@@ -31,6 +31,21 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   group's attrs -- one object instead of ~5 arrays, so one GET to read it remotely.
   Larger tables keep the packed column arrays; schema 2 and 3 stores read unchanged.
 
+### Performance
+
+- `import neurozarr` takes ~0.6 s instead of ~1.9 s: the EDF annotation patch is applied
+  on the first EDF read, not at import (importing `mne.io.edf` pulled in scipy.signal and
+  matplotlib, paid even by code that only reads a store).
+- Cold reads ~20% faster (24 to 20 ms, open + `get` + read, fresh process): `Repo.get`
+  opens a recording's group straight from its path instead of reading the dataset summary
+  and subject index to learn its kind, and hands the view the opened group and array.
+- Commits ~20% faster (50 to 40 ms for a one-channel correction): index rows are decoded
+  a column at a time, and an index blob of unchanged size overwrites its chunk instead of
+  re-creating its array.
+- Conversion opens each probed file once: the codec plan and the ingest share the opened
+  recording (BRAVO subset 0.39 to 0.31 s; on EEGLAB, which loads whole files to open them,
+  the second load is gone).
+
 ### Fixed
 
 - A commit killed partway could leave a store that read fine but could never be written

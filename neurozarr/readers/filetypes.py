@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import mimetypes
 import re
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -170,8 +171,60 @@ def _call(reader: Any, path: Path, **kwargs: Any) -> "mne.io.BaseRaw":
 		return reader(path, **kwargs)
 
 
+def _join_edf_annotation_records() -> None:
+	# applied on the first EDF read, not at import: importing mne.io.edf pulls in
+	# scipy.signal and matplotlib -- 1.3 of the 2.0 s `import neurozarr` took, paid even by
+	# code that only reads a store
+	"""mne turns an EDF+ annotation channel into bytes one data record at a time (a numpy
+	round trip per record), which was 60% of opening a small EDF: ~6 of 9.5 ms per BRAVO
+	file. Handed the records as one row, the same code yields the same bytes -- each
+	record's bytes, concatenated -- in one pass: 9.8 -> 4.3 ms a file."""
+	# ponytail: wraps a private mne function (mne 1.12); skipped if it is gone or no longer
+	# takes the TAL array first. Upstream fix: concatenate the rows in _read_annotations_edf.
+	import inspect
+	import numpy as np
+	try:
+		from mne.io.edf import edf  # type: ignore[import-untyped]
+	except ImportError:
+		return
+	original = getattr(edf, "_read_annotations_edf", None)
+	if original is None or getattr(original, "_neurozarr_joined", False) \
+			or next(iter(inspect.signature(original).parameters), None) != "annotations":
+		return
+
+	def joined(annotations, *args, **kwargs):  # type: ignore[no-untyped-def]
+		if isinstance(annotations, np.ndarray) and annotations.ndim == 2 and len(annotations) > 1:
+			annotations = annotations.reshape(1, -1)
+		return original(annotations, *args, **kwargs)
+
+	joined._neurozarr_joined = True  # type: ignore[attr-defined]
+	edf._read_annotations_edf = joined
+
+
+# the last few recordings opened, by (path, kind, size, mtime): a codec plan opens a
+# sample of a dataset's files and the ingest then opens them again (an EDF open is ~45 ms;
+# half the planning cost on a small dataset). mne opens lazily (preload=False) and nothing
+# here writes to a Raw, so one object serves both; a changed file is reopened.
+_OPENED: "OrderedDict[tuple[str, str | None, int, int], Any]" = OrderedDict()
+_OPENED_MAX = 16
+
+
 def open_raw(path: Path, kind: str | None = None) -> "mne.io.BaseRaw":
 	"""One recording through mne, by the kind :func:`signal_kind`/:func:`folder_kind` gave."""
+	stat = Path(path).stat()
+	key = (str(Path(path).resolve()), kind, stat.st_size, stat.st_mtime_ns)
+	if key in _OPENED:
+		_OPENED.move_to_end(key)
+		return _OPENED[key]
+	raw = _open_raw(path, kind)
+	_OPENED[key] = raw
+	while len(_OPENED) > _OPENED_MAX:
+		_OPENED.popitem(last=False)
+	return raw
+
+
+def _open_raw(path: Path, kind: str | None = None) -> "mne.io.BaseRaw":
+	_join_edf_annotation_records()
 	kind = kind or (folder_kind(path) if path.is_dir() else signal_kind(path)) or "mne"
 	if kind == "bti":
 		pdf = next(p for p in sorted(path.iterdir()) if p.name.startswith("c,rf"))

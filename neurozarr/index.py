@@ -294,7 +294,10 @@ class Table:
 				if (value := self.values(name, np.array([i]))[0]) is not None}
 
 	def rows(self) -> list[dict[str, Any]]:
-		return [self.row(i) for i in range(self.n)]
+		# each column decoded once, then the rows assembled: row(i) per row decoded every
+		# column again for each one (719 lookups for a 14-row subject, half a commit)
+		columns = {name: self.values(name) for name in self.columns}
+		return [{name: column[i] for name, column in columns.items() if column[i] is not None} for i in range(self.n)]
 
 	def find(self, path: str) -> int | None:
 		"""Row of ``path`` by binary search -- rows are sorted by path."""

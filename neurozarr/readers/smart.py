@@ -24,7 +24,7 @@ from ..items import Attrs, ExternalFile, Item, Recording, Table
 from ..log import log_progress
 from ..util import clean_nan, load_json, source_provenance
 from ..codecs import CodecPlan, check_plan_options, plan_codecs
-from .filetypes import _text_doc, companions, decodable, decode_file, folder_kind, open_raw, signal_kind, text_attrs
+from .filetypes import _join_edf_annotation_records, _text_doc, companions, decodable, decode_file, folder_kind, open_raw, signal_kind, text_attrs
 from .formats import UnclaimedPolicy
 
 DATATYPES = ("eeg", "ieeg", "meg", "emg", "nirs", "beh", "anat", "func", "dwi", "fmap", "perf", "pet", "micr",
@@ -752,6 +752,7 @@ class SmartReader:
 			elif fmt == "fieldtrip":
 				yield Recording(entities, mne.io.read_raw_fieldtrip(path, info=None), meta, prefix)
 			elif fmt == "edf":
+				_join_edf_annotation_records()
 				yield Recording(entities, mne.io.read_raw_edf(_as_edf(path), preload=False, verbose=False), meta, prefix)
 			elif pd.notna(row["sfreq"]):
 				meta["data_source_array"] = row["array"]

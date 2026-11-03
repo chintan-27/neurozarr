@@ -737,6 +737,13 @@ class Writer:
 		group = self._require(parent_path)
 		self._flush()
 		data = np.frombuffer(blob, dtype=np.uint8)
+		# same size as the stored one (a correction changes an index's bytes, rarely its
+		# length): overwrite its one chunk -- creating the array anew rewrote its metadata
+		# too, ~10 ms of a commit per blob
+		existing = group.get(name)
+		if isinstance(existing, zarr.Array) and existing.shape == data.shape and existing.dtype == np.uint8:
+			existing[...] = data
+			return
 		array = group.create_array(name, shape=data.shape, chunks=data.shape or (1,), dtype=np.uint8, overwrite=True)
 		array[...] = data
 		self._made(parent_path, name)

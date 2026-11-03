@@ -1369,6 +1369,22 @@ class Repo:
 		"""One item by its path (as ``ls``, ``status`` and ``query`` print it), found by
 		binary search in its subject's index."""
 		sub_id = path.split("/", 1)[0]
+		rel = path[len(sub_id) + 1:]
+		# a recording's path is its group: open that directly -- the index lookup reads two
+		# blobs (dataset summary, subject index) just to learn the kind, ~6 of a cold
+		# read's ~24 ms. A group holding a "data" array is a recording (as views_at decides).
+		# The view gets the group and array already open, so nothing is read twice.
+		if rel:
+			try:
+				node = self.root_of(sub_id, version)[rel]
+				group = node if isinstance(node, zarr.Group) else None
+				data = group.get("data") if group is not None else None
+			except (KeyError, *_NO_COMMITTED_ROOT, icechunk.IcechunkError):
+				group, data = None, None
+			if group is not None and isinstance(data, zarr.Array):
+				view = RecordingView(group, parse_entities(rel.rsplit("/", 1)[-1]), path, self._write_back())
+				view._data = data
+				return view
 		table = self._subject_table(sub_id, version)
 		row = table.find(path) if table is not None else None
 		if row is None or table is None:
