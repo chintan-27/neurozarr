@@ -115,7 +115,7 @@ def _quiet() -> None:
 def main(sampler: Path) -> None:
 	_quiet()
 	with open(sampler / "manifest.tsv") as f:
-		rows = list(csv.DictReader(f, delimiter="\t"))
+		rows = [r for r in csv.DictReader(f, delimiter="\t") if r.get("tier", "coverage") == "coverage"]
 	counter = itertools.count()
 	results = []
 	for row in rows:

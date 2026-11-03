@@ -1,18 +1,29 @@
-"""Build the development sampler: one small folder (~125 MB) holding every file
-type the paper touches -- EEG/iEEG/MEG/fNIRS/spike formats, NWB, MRI/PET,
-DICOM, microscopy, video, audio, images, tables -- so arms and readers can be
-exercised locally in minutes. It is a development fixture only: nothing in the
-paper is measured on it, and no configuration is chosen with it.
+"""Build the sample: two parts with two jobs.
+
+coverage/ (~125 MB) holds every file type the paper touches -- EEG/iEEG/MEG/fNIRS/spike
+formats, NWB, MRI/PET, DICOM, microscopy, video, audio, images, tables -- small, so
+every setup can be checked on every type in minutes. Its recordings are seconds long:
+it says whether a setup works, never which configuration is best.
+
+tuning/ (~1.5 GB) holds whole, real-length recordings from the paper's datasets, chosen
+across each dataset's range of sizes (sampling rate, channels and length vary with
+them) -- what chunk, codec and layout choices are tuned on. These recordings are listed
+in tuning/held_out.tsv: the evaluation leaves them out, so no configuration is judged on
+the recordings it was chosen with.
 
 	python scripts/bench/make_sampler.py [--out .bench_scratch/sampler] [--cache .bench_scratch/sampler_cache]
+	    [--skip-tuning] [--data-root DIR]
 
 Layout:
-	bids/<source>/      data that already is BIDS, as a small valid dataset each
-	extras/<group>/<format>/   everything else, under its original file names
-	                           (multi-file formats reference their own names)
-	manifest.tsv        one row per item: group, format, path, source, licence,
-	                    transform, bytes, files -- becomes the coverage table
-	SHA256SUMS          every file
+	coverage/bids/<source>/      data that already is BIDS, as a small valid dataset each
+	coverage/extras/<group>/<format>/   everything else, under its original file names
+	                                    (multi-file formats reference their own names)
+	tuning/<dataset>/            a BIDS subset (or, for CHB-MIT, its own folder layout) of
+	                             the chosen recordings and everything reading them needs
+	tuning/held_out.tsv          the tuning recordings, by source path
+	manifest.tsv                 one row per item: tier, group, format, path, source,
+	                             licence, transform, bytes, files
+	SHA256SUMS                   every file
 
 Whole files throughout, except where no small file exists: a BOLD run cut to
 its first volumes, a WAV cut to its first second-ish, one resolution level of
@@ -22,6 +33,7 @@ are never copied: they would pass as "supported" while holding no data.
 """
 
 import argparse
+import csv
 import gzip
 import hashlib
 import io
@@ -171,13 +183,14 @@ class Sampler:
 		files = {k: v for k, v in self._fetch(pairs).items() if not v[:100].lstrip().lower().startswith(b"<!doctype html")}
 		self.add("BIDS", fmt, f"bids/{name}", BEX + name, L_BEX, files, transform)
 
-	def write_manifest(self) -> None:
-		cols = ["group", "format", "path", "source", "licence", "transform", "bytes", "files"]
-		lines = ["\t".join(cols)] + ["\t".join(str(r[c]) for c in cols) for r in self.rows]
-		(self.out / "manifest.tsv").write_text("\n".join(lines) + "\n")
-		sums = [f"{hashlib.sha256(f.read_bytes()).hexdigest()}  {f.relative_to(self.out)}"
-				for f in sorted(self.out.rglob("*")) if f.is_file() and f.name not in ("manifest.tsv", "SHA256SUMS")]
-		(self.out / "SHA256SUMS").write_text("\n".join(sums) + "\n")
+def write_manifest(root: Path, rows: list[dict]) -> None:
+	"""manifest.tsv (paths relative to ``root``) and SHA256SUMS of every file under it."""
+	cols = ["tier", "group", "format", "path", "source", "licence", "transform", "bytes", "files"]
+	lines = ["\t".join(cols)] + ["\t".join(str(r[c]) for c in cols) for r in rows]
+	(root / "manifest.tsv").write_text("\n".join(lines) + "\n")
+	sums = [f"{hashlib.sha256(f.read_bytes()).hexdigest()}  {f.relative_to(root)}"
+			for f in sorted(root.rglob("*")) if f.is_file() and f.name not in ("manifest.tsv", "SHA256SUMS")]
+	(root / "SHA256SUMS").write_text("\n".join(sums) + "\n")
 
 
 def nifti_head(gz: bytes, volumes: int) -> bytes:
@@ -204,11 +217,20 @@ def wav_head(partial: bytes) -> bytes:
 	return buf.getvalue()
 
 
-def build(out: Path, cache: Path) -> Sampler:
+def build(out: Path, cache: Path, tuning: bool = True, data_root: Path = ROOT) -> list[dict]:
 	if out.exists():
 		shutil.rmtree(out)
 	out.mkdir(parents=True)
 	cache.mkdir(parents=True, exist_ok=True)
+	rows = [{**r, "tier": "coverage", "path": f"coverage/{r['path']}"} for r in build_coverage(out / "coverage", cache)]
+	if tuning:
+		rows += build_tuning(out / "tuning", data_root)
+	write_manifest(out, rows)
+	return rows
+
+
+def build_coverage(out: Path, cache: Path) -> list[dict]:
+	out.mkdir(parents=True)
 	s = Sampler(out, cache)
 
 	# --- BIDS datasets -------------------------------------------------------
@@ -314,8 +336,93 @@ def build(out: Path, cache: Path) -> Sampler:
 	s.add("image", "JPEG (electrode photo)", "extras/images/photo", BEX + "ieeg_filtered_speech", L_BEX,
 		  s.github("bids-standard/bids-examples", BEX, "extras/images/photo", ["ieeg_filtered_speech/sub-cm4/ieeg/sub-cm4_photo.jpg"]))
 
-	s.write_manifest()
-	return s
+	return s.rows
+
+
+# --- tuning: whole real-length recordings ----------------------------------------------
+
+# dataset -> (where it lives, how many recordings, at which size quantiles). BRAVO's
+# recordings are tiny (median 0.1 MB), so its value is many of them across sizes; the
+# others contribute short, typical and long recordings.
+TUNING: dict[str, tuple[str, list[float]]] = {  # paths relative to --data-root
+	"bravo": ("BIDS", [(i + 0.5) / 20 for i in range(20)]),
+	"chbmit": ("datasets/chbmit", [0.1, 0.5, 0.9]),
+	"hbn_eeg": ("datasets/hbn_eeg", [0.1, 0.5, 0.9]),
+	"pediatric_ieeg": ("datasets/pediatric_ieeg", [0.1, 0.5, 0.9]),
+}
+_RECORDING_EXTS = (".edf", ".bdf", ".set", ".vhdr", ".fif")
+
+
+def _recordings_in(root: Path) -> list[Path]:
+	return sorted(f for f in root.rglob("*") if f.suffix.lower() in _RECORDING_EXTS and f.is_file()
+				  and "derivatives" not in f.relative_to(root).parts and not f.name.startswith("."))
+
+
+def _pick(files: list[Path], quantiles: list[float]) -> list[Path]:
+	"""The recordings at these size quantiles (ties broken by path): deterministic, so a
+	rebuild picks the same ones."""
+	ordered = sorted(files, key=lambda f: (f.stat().st_size, str(f)))
+	picked = [ordered[min(len(ordered) - 1, int(q * len(ordered)))] for q in quantiles]
+	return list(dict.fromkeys(picked))
+
+
+def _compatible(sidecar: Path, recording: Path) -> bool:
+	"""Whether a file beside a recording belongs with it: none of the entities both carry
+	differ (its channels and events, the folder's electrodes and coordsystem -- not
+	another run's or task's files)."""
+	from neurozarr.entities import split_stem
+	strip = lambda f: f.name.split(".", 1)[0]
+	mine, _ = split_stem(strip(recording))
+	theirs, _ = split_stem(strip(sidecar))
+	return all(mine.get(k, v) == v for k, v in theirs.items())
+
+
+def _bids_subset(root: Path, recordings: list[Path], dest: Path) -> dict[str, Path]:
+	"""Everything reading these recordings needs: the dataset's top-level files, every
+	file at subject and session level, and in each recording's folder the files that go
+	with it (data-file companions included -- BrainVision's .eeg, EEGLAB's .fdt)."""
+	files: dict[str, Path] = {}
+	for f in root.iterdir():
+		if f.is_file():
+			files[f.name] = f
+	for rec in recordings:
+		parts = rec.relative_to(root).parts
+		for depth in range(1, len(parts) - 1):  # subject and session levels
+			level = root.joinpath(*parts[:depth])
+			for f in level.iterdir():
+				if f.is_file():
+					files[str(f.relative_to(root))] = f
+		for f in rec.parent.iterdir():
+			if f.is_file() and _compatible(f, rec):
+				files[str(f.relative_to(root))] = f
+	return {f"{dest.name}/{rel}": f for rel, f in files.items()}
+
+
+def build_tuning(out: Path, data_root: Path = ROOT) -> list[dict]:
+	out.mkdir(parents=True)
+	rows, held_out = [], ["dataset\tsource\tbytes"]
+	for name, (relative, quantiles) in TUNING.items():
+		root = Path(data_root) / relative
+		if not root.exists():
+			print(f"  tuning: {name} not found at {root}; skipped")
+			continue
+		chosen = _pick(_recordings_in(root), quantiles)
+		if (root / "dataset_description.json").exists():
+			files = _bids_subset(root, chosen, out / name)
+		else:  # CHB-MIT: patient folders, kept as they are
+			files = {f"{name}/{rec.relative_to(root)}": rec for rec in chosen}
+		total = 0
+		for rel, src in files.items():
+			dest = out / rel
+			dest.parent.mkdir(parents=True, exist_ok=True)
+			shutil.copyfile(src, dest)
+			total += dest.stat().st_size
+		held_out += [f"{name}\t{rec}\t{rec.stat().st_size}" for rec in chosen]
+		rows.append({"tier": "tuning", "group": name, "format": ",".join(sorted({r.suffix.lower() for r in chosen})),
+					 "path": f"tuning/{name}", "source": str(root), "licence": "see source dataset",
+					 "transform": f"{len(chosen)} whole recordings at size quantiles", "bytes": total, "files": len(files)})
+	(out / "held_out.tsv").write_text("\n".join(held_out) + "\n")
+	return rows
 
 
 def _omezarr_level(cache: Path, level: int) -> dict[str, bytes | Path]:
@@ -342,8 +449,22 @@ if __name__ == "__main__":
 	ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
 	ap.add_argument("--out", type=Path, default=ROOT / ".bench_scratch/sampler")
 	ap.add_argument("--cache", type=Path, default=ROOT / ".bench_scratch/sampler_cache")
+	ap.add_argument("--skip-tuning", action="store_true", help="build only the coverage part")
+	ap.add_argument("--data-root", type=Path, default=ROOT,
+					help="where the datasets live (BIDS/, datasets/chbmit/, ...): default this checkout")
+	ap.add_argument("--tuning-only", action="store_true",
+					help="rebuild only tuning/, keeping the coverage part and its manifest rows as they are")
 	args = ap.parse_args()
-	s = build(args.out, args.cache)
-	for r in s.rows:
-		print(f"{r['bytes'] / 1e6:8.2f} MB  {r['files']:4d} files  {r['group']:<12} {r['format']}")
-	print(f"{sum(r['bytes'] for r in s.rows) / 1e6:8.2f} MB total, {len(s.rows)} items -> {args.out}")
+	if args.tuning_only:
+		with open(args.out / "manifest.tsv") as f:
+			kept = [r for r in csv.DictReader(f, delimiter="\t") if r.get("tier", "coverage") == "coverage"]
+		shutil.rmtree(args.out / "tuning", ignore_errors=True)
+		rows = kept + build_tuning(args.out / "tuning", args.data_root)
+		write_manifest(args.out, rows)
+	else:
+		rows = build(args.out, args.cache, tuning=not args.skip_tuning, data_root=args.data_root)
+	for r in rows:
+		print(f"{int(r['bytes']) / 1e6:9.2f} MB  {int(r['files']):4d} files  {r['tier']:<9}{r['group']:<15} {r['format']}")
+	for tier in ("coverage", "tuning"):
+		part = [r for r in rows if r["tier"] == tier]
+		print(f"{sum(int(r['bytes']) for r in part) / 1e6:9.2f} MB in {tier} ({len(part)} items)")
