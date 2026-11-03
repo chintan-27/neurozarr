@@ -41,11 +41,11 @@ neurozarr = "neurozarr.cli:main"
 
 [project.optional-dependencies]
 dev = ["pytest", "pytest-timeout", "tqdm", "mypy", "pandas-stubs", "build", "nibabel",
-	   "neo", "pydicom", "tifffile", "imagecodecs", "defusedxml", "antio", "pymef", "curryreader", "pymatreader"]
+	   "neo", "pydicom", "tifffile", "imagecodecs", "defusedxml", "antio", "pymef", "curryreader", "pymatreader", "mffpy", "hdf5plugin"]
 docs = ["sphinx", "myst-parser", "furo"]
 imaging = ["nibabel"]
 # every reader past mne, each imported only when its format turns up
-formats = ["nibabel", "neo", "pydicom", "tifffile", "imagecodecs", "defusedxml", "antio", "pymef", "curryreader", "pymatreader"]
+formats = ["nibabel", "neo", "pydicom", "tifffile", "imagecodecs", "defusedxml", "antio", "pymef", "curryreader", "pymatreader", "mffpy", "hdf5plugin"]
 
 [tool.setuptools.packages.find]
 include = ["neurozarr*"]
