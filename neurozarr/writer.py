@@ -192,6 +192,22 @@ class CodecConfig:
 			raise ValidationError("max_chunk_samples must be positive")
 
 
+# Every commit of a fork records the fork's snapshot id in the commit's metadata, so a
+# later process can tell "this fork was already committed" from "someone else changed
+# the branch" -- the difference between finishing an interrupted commit and a conflict.
+FORK_MARK = "neurozarr_fork"
+
+
+def landed_fork(repo: icechunk.Repository, branch: str, fork: str, base: str | None) -> str | None:
+	"""The snapshot that committed ``fork`` on ``branch`` since ``base``, if one did."""
+	for info in repo.ancestry(branch=branch):
+		if info.id == base:
+			return None
+		if (info.metadata or {}).get(FORK_MARK) == fork:
+			return info.id
+	return None
+
+
 def _clashes(theirs: Any, mine: Any) -> list[str]:
 	"""Paths both sides changed: the same chunk of an array, or any node whose
 	metadata either side created, deleted, moved or updated. Both sides creating the
@@ -299,6 +315,15 @@ class Writer:
 	def root(self) -> zarr.Group:
 		self._flush()
 		return self._root
+
+	def drop_fork_snapshot(self) -> None:
+		"""Delete the fork's own snapshot copy, which nothing refers to once it is committed.
+		Only safe once no staged state can reopen the fork: a fork whose snapshot is gone
+		cannot be opened, so a staging area still naming it would be stuck."""
+		if self.snapshot_dir is not None and isinstance(self._session, icechunk.ForkSession):
+			# ponytail: local stores only; on object storage the fork's snapshot stays
+			# until `gc`, until deletion through the store's own API is added with S3
+			(self.snapshot_dir / self._session.snapshot_id).unlink(missing_ok=True)
 
 	def _flush(self) -> None:
 		if self._pending:
@@ -728,7 +753,7 @@ class Writer:
 			self._reset_paths()
 
 	def save(self, message: str, metadata: dict[str, Any] | None = None,
-			 rebuilt: "Callable[[str], bool] | None" = None) -> str | None:
+			 rebuilt: "Callable[[str], bool] | None" = None, drop_fork: bool = True) -> str | None:
 		"""Commit what this writer staged. Nothing staged is left alone -- icechunk
 		refuses empty commits, and touching one subject shouldn't fail on the others.
 
@@ -737,6 +762,12 @@ class Writer:
 		fork was taken (measured: a concurrent write to the same array vanished), so
 		that is checked here first: if the branch moved and touched the same arrays
 		(the same chunks, or any node's metadata), nothing is merged.
+
+		If the branch moved because an earlier, killed process already committed this
+		very fork, that commit is returned instead -- finishing it, not conflicting with it.
+
+		``drop_fork=False`` keeps the fork's snapshot file for the caller to delete with
+		:meth:`drop_fork_snapshot` once nothing staged can still reopen the fork.
 		"""
 		self.drifted = False
 		self._flush()
@@ -745,8 +776,14 @@ class Writer:
 		if self._repo is None:  # a plain writable session (store creation, migration)
 			snapshot = self._session.commit(message, metadata)
 		else:
+			fork = self._session.snapshot_id if isinstance(self._session, icechunk.ForkSession) else None
 			tip = self._repo.lookup_branch(self._branch)
 			self.drifted = self._base is not None and tip != self._base
+			landed = landed_fork(self._repo, self._branch, fork, self._base) if self.drifted and fork else None
+			if landed is not None:
+				self.drifted = False
+				log_progress("Committed", self._label or "store", f"snapshot {landed} (by an interrupted run)")
+				return landed
 			if self.drifted:
 				assert self._base is not None
 				clashes = _clashes(self._repo.diff(from_snapshot_id=self._base, to_snapshot_id=tip),
@@ -760,11 +797,9 @@ class Writer:
 						f"changed on {self._branch!r} since this was staged; reset it and add it again")
 			session = self._repo.writable_session(self._branch)
 			session.merge(cast(icechunk.ForkSession, self._session))
-			snapshot = session.commit(message, metadata)
-			if self.snapshot_dir is not None and isinstance(self._session, icechunk.ForkSession):
-				# ponytail: local stores only; on object storage the fork's snapshot stays
-				# until `gc`, until deletion through the store's own API is added with S3
-				(self.snapshot_dir / self._session.snapshot_id).unlink(missing_ok=True)
+			snapshot = session.commit(message, {**(metadata or {}), **({FORK_MARK: fork} if fork else {})})
+			if drop_fork:
+				self.drop_fork_snapshot()
 		log_progress("Committed", self._label or "store", f"snapshot {snapshot}")
 		log_mem()
 		return snapshot

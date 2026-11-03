@@ -9,6 +9,12 @@ The index holds, per touched repository (a subject, or ``_dataset``), a pickled
 Icechunk fork -- the staged changes; chunks themselves were already written to the
 store when staged, as git writes objects at ``add`` -- plus the snapshot the fork
 was taken from, which ``commit`` needs to detect a conflicting change made since.
+
+It is also ``commit``'s journal. Once a subject's fork is committed, the fork is
+replaced by a record of that snapshot (and the subject's new index), and the dataset
+version publishing it comes after. A commit killed in between leaves the record, so
+the next ``commit`` publishes it rather than redoing the subject -- or ``reset`` rolls
+the subject back -- instead of reopening a fork that no longer exists.
 """
 
 import datetime
@@ -150,6 +156,39 @@ class LocalState:
 		folder = self._index(branch)
 		if folder is not None:
 			for suffix in (".fork", ".base", ".rows.json"):
+				(folder / f"{repo_id}{suffix}").unlink(missing_ok=True)
+
+	def mark_committed(self, branch: str, repo_id: str, snapshot: str, index: bytes | None) -> None:
+		"""Journal a subject whose fork is committed but not yet published, then drop the
+		fork. Written before the fork is removed: a crash between the two leaves both,
+		and the record wins (see Repo._attach_local_state)."""
+		folder = self._index(branch)
+		if folder is None:
+			return
+		if index is not None:
+			tmp = folder / f".{repo_id}.index.tmp"
+			tmp.write_bytes(index)
+			tmp.replace(folder / f"{repo_id}.index")
+		tmp = folder / f".{repo_id}.committed.tmp"
+		tmp.write_text(snapshot)
+		tmp.replace(folder / f"{repo_id}.committed")  # the record exists only once complete
+		self.unstage(branch, repo_id)
+
+	def committed(self, branch: str) -> dict[str, tuple[str, bytes | None]]:
+		"""repo id -> (snapshot, index) for every subject committed but not yet published."""
+		folder = self._index(branch)
+		if folder is None or not folder.exists():
+			return {}
+		out = {}
+		for path in sorted(folder.glob("*.committed")):
+			index = folder / f"{path.stem}.index"
+			out[path.stem] = (path.read_text().strip(), index.read_bytes() if index.exists() else None)
+		return out
+
+	def unmark(self, branch: str, repo_id: str) -> None:
+		folder = self._index(branch)
+		if folder is not None:
+			for suffix in (".committed", ".index"):
 				(folder / f"{repo_id}{suffix}").unlink(missing_ok=True)
 
 	def staged(self, branch: str) -> dict[str, tuple[Any, str, dict[str, dict[str, Any]]]]:

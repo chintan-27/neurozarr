@@ -32,7 +32,7 @@ from . import index as nzindex, state, util
 from .entities import parse_entities
 from .query import QueryResult, mask as query_mask, parse as parse_query, prune as prune_query, subject_values
 from .codecs import CodecPlan
-from .writer import CodecConfig, ExistingPolicy, Writer, _clashes, _copy_node, copy_chunks
+from .writer import CodecConfig, ExistingPolicy, Writer, _clashes, _copy_node, copy_chunks, landed_fork
 
 
 # "Nothing has been committed here yet" is signalled by four different exception
@@ -185,6 +185,9 @@ class Repo:
 		# it only when the store is remote
 		self.index_cache = not state.is_local(target)
 		self._removed_subjects: set[str] = set()
+		# subjects an interrupted commit already committed but never published, by id:
+		# (snapshot, its index) -- from the local journal; the next commit publishes them
+		self._journal: dict[str, tuple[str, bytes | None]] = {}
 		self._failed = False
 		self._plan: CodecPlan | None = None  # the reader's codec plan, during an ingest only
 
@@ -249,7 +252,23 @@ class Repo:
 			self._invalidate_read_cache()
 		if self._mode != "a":
 			return
+		# what an interrupted commit left: subjects committed but not published (publish
+		# them next commit), unless the dataset version already pins them (killed after
+		# publishing, before the staging area was cleared)
+		self._journal = {}
+		for repo_id, (snapshot, index) in self._local.committed(self._branch).items():
+			if manifest.subject_snapshots.get(repo_id) == snapshot:
+				self._local.unmark(self._branch, repo_id)
+			else:
+				self._journal[repo_id] = (snapshot, index)
 		for repo_id, (forked, base, rows) in self._local.staged(self._branch).items():
+			if repo_id in self._journal:  # killed between recording a commit and dropping its fork
+				self._local.unstage(self._branch, repo_id)
+				continue
+			if repo_id == "_dataset" and landed_fork(self._icechunk_repo("_dataset"), self._branch,
+													 forked.snapshot_id, base):
+				self._local.unstage(self._branch, repo_id)  # its dataset version was published
+				continue
 			writer = self._committer(Writer(forked, self._codec, repo_id, repo=self._icechunk_repo(repo_id),
 											branch=self._branch, base=base), repo_id)
 			writer.captured = rows
@@ -739,11 +758,15 @@ class Repo:
 		"""
 		if self._failed:
 			raise RuntimeError("cannot commit a failed transaction; call reset() and retry")
-		if not self._writers and not self._removed_subjects:
+		if not self._writers and not self._removed_subjects and not self._journal:
 			return None
 
-		touched: dict[str, str] = {}
-		indexes: dict[str, bytes | None] = {}
+		# an interrupted commit's subjects first: committed already, only to be published
+		touched: dict[str, str] = {sub: snapshot for sub, (snapshot, _) in self._journal.items()}
+		indexes: dict[str, bytes | None] = {sub: index for sub, (_, index) in self._journal.items() if index is not None}
+		for sub_id, (landed, index) in self._journal.items():
+			if index is None:
+				indexes[sub_id] = nzindex.build_subject(self._root_at(sub_id, landed), sub_id).finish(landed)
 		try:
 			for sub_id, writer in list(self._writers.items()):
 				if sub_id == "_dataset" or not writer.session.has_uncommitted_changes:
@@ -757,13 +780,18 @@ class Repo:
 						previous, writer.root, sub_id, _summarize(writer.session.status()), writer.captured)
 				else:
 					pending = None
-				snapshot = writer.save(message)
+				snapshot = writer.save(message, drop_fork=False)
 				if snapshot is None:
 					continue
 				touched[sub_id] = snapshot
 				if pending is None or writer.drifted:  # someone else's commit is in it too
 					pending = nzindex.build_subject(self._root_at(sub_id, snapshot), sub_id)
 				indexes[sub_id] = pending.finish(snapshot)
+				# journal before the fork goes: from here a crash leaves "publish this",
+				# never a staged fork whose snapshot was deleted
+				if self._local is not None:
+					self._local.mark_committed(self._branch, sub_id, snapshot, indexes[sub_id])
+				writer.drop_fork_snapshot()
 		except icechunk.ConflictError as exc:
 			self._failed = True
 			raise WriteConflictError("another writer changed the same subject; abort and retry") from exc
@@ -964,7 +992,7 @@ class Repo:
 			"subjects": sorted(subject_snapshots),
 		}))
 		try:
-			dataset_snapshot = dataset_writer.save(message, rebuilt=_rebuilt_at_publish)
+			dataset_snapshot = dataset_writer.save(message, rebuilt=_rebuilt_at_publish, drop_fork=False)
 		except icechunk.ConflictError as exc:
 			if user_changes:
 				self._failed = True
@@ -994,17 +1022,19 @@ class Repo:
 				MANIFEST_ATTR: manifest.as_dict(), "subjects": sorted(merged_snapshots),
 			}))
 			try:
-				dataset_snapshot = dataset_writer.save(message, rebuilt=_rebuilt_at_publish)
+				dataset_snapshot = dataset_writer.save(message, rebuilt=_rebuilt_at_publish, drop_fork=False)
 			except icechunk.ConflictError as retry_exc:
 				self._failed = True
 				raise WriteConflictError("dataset publication conflicted twice; abort and retry") from retry_exc
 
 		self._writers.clear()
 		self._removed_subjects.clear()
+		self._journal.clear()
 		self._base_manifest = manifest
 		self._invalidate_read_cache()
 		if self._local is not None:
 			self._local.clear(self._branch)
+		dataset_writer.drop_fork_snapshot()  # nothing staged names it any more
 		return dataset_snapshot
 
 	def reset(self, *subjects: str) -> None:
@@ -1013,9 +1043,20 @@ class Repo:
 		Chunks already written for them stay in storage, unreferenced, until
 		garbage-collected -- as git keeps unreachable objects.
 		"""
-		for repo_id in subjects or tuple(self._writers) + tuple(self._removed_subjects):
+		for repo_id in subjects or tuple(self._writers) + tuple(self._removed_subjects) + tuple(self._journal):
 			self._writers.pop(repo_id, None)
 			self._removed_subjects.discard(repo_id)
+			if repo_id in self._journal:
+				# an interrupted commit got this subject committed but not published: move
+				# its branch back to what the dataset version pins, so the next commit
+				# can't publish the abandoned change along with its own
+				self._journal.pop(repo_id)
+				manifest = self._manifest()
+				pin = manifest.subject_snapshots.get(repo_id) if manifest else None
+				if pin is not None:
+					self._icechunk_repo(repo_id).reset_branch(self._branch, pin)
+				if self._local is not None:
+					self._local.unmark(self._branch, repo_id)
 			if self._local is not None:
 				self._local.unstage(self._branch, repo_id)
 		if not subjects:
@@ -1456,7 +1497,9 @@ class Repo:
 		"""
 		staged = {repo_id: _summarize(writer.session.status()) for repo_id, writer in sorted(self._writers.items())
 				  if writer.session.has_uncommitted_changes}
-		return {"branch": self._branch, "staged": staged, "removed_subjects": sorted(self._removed_subjects)}
+		return {"branch": self._branch, "staged": staged, "removed_subjects": sorted(self._removed_subjects),
+				**({"interrupted_commit": {sub: snap for sub, (snap, _) in sorted(self._journal.items())}}
+				   if self._journal else {})}
 
 	def show(self, version: str | None = None) -> dict[str, Any]:
 		"""One dataset version (``git show``): its id, message, time, tags, the subjects
@@ -1577,6 +1620,7 @@ class Repo:
 			raise ValueError(f"no such branch: {name!r} (create it with switch -c)")
 		self._branch = name
 		self._writers.clear()
+		self._journal = {}
 		self._removed_subjects = set()
 		self._base_manifest = None
 		self._failed = False

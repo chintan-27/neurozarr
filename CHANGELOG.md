@@ -33,6 +33,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- A commit killed partway could leave a store that read fine but could never be written
+  again ("object not found" on every later open for writing): the staging area still
+  named a fork whose snapshot the commit had already deleted. Commits are now journaled
+  in the local staging area -- a subject committed but not yet published is recorded,
+  and the next `commit` publishes it (`status` shows it as `interrupted_commit`; `reset`
+  rolls it back); a retried commit recognises its own earlier, unrecorded commit instead
+  of reporting a conflict; fork snapshots are deleted only once nothing staged names them.
+  Found by killing real commits at 0-200 ms; every kill point now leaves the old version
+  readable and the retry succeeding.
 - `BidsReader` silently dropped recordings stored as folders (MEF3 `.mefd`, CTF `.ds`),
   `scans.tsv`, and everything outside the datatype folders.
 - BDF and most GDF files failed to write: their calibration was applied to int16, which
