@@ -34,14 +34,14 @@ import numpy as np
 
 from common import (Rec, Unsupported, clean_json, datalad_diff, datalad_init, datalad_revert,  # noqa: F401
 					datalad_save, datalad_unlock, datalad_versions, datalad_worktree, encode_int16, fresh,
-					in_parts, int16_calibration, load_config, matches, part_items, rec_id, resolve, save_config)
+					in_parts, int16_calibration, load_config, matches, part_items, rec_id, resolve, save_config,
+					slab_samples)
 
 NAME = "hdf5+datalad"
 VERSIONING = "DataLad (git + git-annex)"
 OPTIONS = {"layout", "dtype", "chunk_samples", "codec", "workers", "chunk_cache_mb"}
 DEFAULTS = {"layout": "subject", "dtype": "float32", "chunk_samples": "auto", "codec": None, "workers": 1,
 			"chunk_cache_mb": 1}
-_SLAB = 65536  # samples written at a time
 
 _opened: dict[Path, dict[str, tuple[Any, str]]] = {}  # folder -> rec id -> (open file, dataset path)
 
@@ -116,8 +116,9 @@ def _write(source: Path, store: Path, config: dict[str, Any], part: dict[str, An
 				chunks: Any = None if config["chunk_samples"] == "auto" and not filters else \
 					True if config["chunk_samples"] == "auto" else (shape[0], min(shape[1], int(config["chunk_samples"])))
 				ds = f.require_group(inside).create_dataset("data", shape=shape, dtype=dtype, chunks=chunks, **filters)
-				for start in range(0, raw.n_times, _SLAB):
-					stop = min(raw.n_times, start + _SLAB)
+				slab = slab_samples(shape[0], ds.chunks[1] if ds.chunks else 1)
+				for start in range(0, raw.n_times, slab):
+					stop = min(raw.n_times, start + slab)
 					physical = raw.get_data(start=start, stop=stop)
 					ds[:, start:stop] = physical.astype(np.float32) if calibration is None else \
 						encode_int16(physical, *calibration)

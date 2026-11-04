@@ -35,7 +35,8 @@ from hdmf.data_utils import GenericDataChunkIterator  # type: ignore[import-unty
 
 from common import (Rec, Unsupported, clean_json, datalad_diff, datalad_init, datalad_revert,  # noqa: F401
 					datalad_save, datalad_unlock, datalad_versions, datalad_worktree, fresh, in_parts,
-					int16_calibration, load_config, matches, part_items, rec_id, resolve, save_config, split_id)
+					int16_calibration, load_config, matches, part_items, rec_id, resolve, save_config, slab_samples,
+					split_id)
 from s4_hdf5_datalad import h5_filters
 
 NAME = "nwb+datalad"
@@ -163,7 +164,8 @@ def _write(source: Path, store: Path, config: dict[str, Any], part: dict[str, An
 			rows_per_chunk = max(1, _AUTO_CHUNK_BYTES // (nchan * itemsize)) if config["chunk_samples"] == "auto" \
 				else int(config["chunk_samples"])
 			chunks = (min(n, rows_per_chunk), nchan)
-			data = H5DataIO(_Samples(raw, gain, offset, chunk_shape=chunks, buffer_shape=chunks),
+			buffer = (min(n, slab_samples(nchan, chunks[0])), nchan)
+			data = H5DataIO(_Samples(raw, gain, offset, chunk_shape=chunks, buffer_shape=buffer),
 							chunks=chunks if filters or config["chunk_samples"] != "auto" else None,
 							allow_plugin_filters=True, **filters)
 			scaling = {} if gain is None else {"channel_conversion": gain.tolist(), "offset": offset}

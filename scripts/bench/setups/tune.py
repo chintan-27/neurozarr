@@ -12,18 +12,21 @@ One JSON line per measurement. The store is deleted before the next configuratio
 
 decide -- per setup, the rule fixed before any measurement: among configurations whose
 store is within 10% of the smallest and whose conversion is within 2x of the fastest,
-the one whose worst read slowdown is smallest. A read's slowdown is its median time over
-the fastest configuration's, per workload and recording; a configuration's worst is the
+the one whose worst read slowdown is smallest. If none is within both, the size limit
+stays and the conversion limit widens just enough to admit the first that fits.
+Conversion is timed ``reps`` times per dataset (the median counts), the source evicted each time. A read's slowdown is its median time over
+the fastest configuration's, per workload and recording, times under 5 ms counted as 5 ms; a configuration's worst is the
 largest of those, over every workload and recording -- the config that is never badly
 slow for anyone.
 
 Every setup gets the same search budget: 2 dtypes x 4 chunk sizes x its library's 3
 strongest codecs = 24 configurations. Setup 5 (plain Zarr, the control) is not swept --
 it runs with setup 1's choice; setups 2 and 7 have nothing to tune. Conversion
-parallelism changes no stored byte and is measured on its own, after.
+parallelism changes no stored byte: every configuration converts with WORKERS workers.
 
-"Cold" here is a fresh session -- every handle reopened, the OS page cache evicted for
-store and source -- not a fresh process (one process per recording measures all of its
+Every read gets a fresh session (every handle reopened, so no library cache carries over);
+"cold" also evicts the OS page cache for store and source, "warm" leaves it as the cold read
+did. Not a fresh process (one process per recording measures all of its
 reads): ~700 processes per setup instead of ~20,000. A whole-recording read is skipped
 when its float64 copy would exceed 2 GB; the scan reads such a recording in full anyway.
 """
@@ -51,6 +54,7 @@ sys.path.insert(0, str(HERE))
 import run  # noqa: E402  (the shared measurement helpers: eviction, comparison, timing)
 
 SEED = 0
+FLOOR = 0.005  # s: read times below this count as this in decide
 FULL_READ_LIMIT = 2 << 30  # bytes of float64 a whole-recording read may build
 DTYPES = ["int16", "float32"]
 CHUNKS = [4096, 16384, 65536, 262144]
@@ -64,6 +68,7 @@ CODECS = {  # each library's three strongest
 	"s6_tiledb": [{"name": "zstd", "level": 3, "shuffle": "byte"}, {"name": "zstd", "level": 3, "shuffle": "bit"},
 				  {"name": "lz4", "level": 5, "shuffle": "bit"}],
 }
+WORKERS = 8  # conversion parallelism in every configuration (the job's cores); reads stay serial
 FIXED = {  # set the same in every configuration of a setup, never part of the search
 	"s3_nwb_datalad": {"chunk_cache_mb": 64},  # generous: HDF5's 1 MiB default is smaller than a chunk
 	"s4_hdf5_datalad": {"chunk_cache_mb": 64},
@@ -71,7 +76,7 @@ FIXED = {  # set the same in every configuration of a setup, never part of the s
 
 
 def grid(setup: str) -> list[dict[str, Any]]:
-	return [{"dtype": d, "chunk_samples": c, "codec": k, **FIXED.get(setup, {})}
+	return [{"dtype": d, "chunk_samples": c, "codec": k, "workers": WORKERS, **FIXED.get(setup, {})}
 			for d, c, k in itertools.product(DTYPES, CHUNKS, CODECS[setup])]
 
 
@@ -108,9 +113,13 @@ def measure_recording(setup: str, source: str, store: str, rid: str, reps: int) 
 	for rep in range(reps):
 		for name, args in ops:
 			for cache in ("cold", "warm"):
-				mod = importlib.reload(importlib.import_module(setup)) if cache == "cold" else sys.modules[setup]
+				# a fresh session either way (the reload drops every open handle and the
+				# library's own chunk cache); cold also evicts the OS page cache, warm reads
+				# what the cold read just left in it. A warm read in the same session measured
+				# the library's cache answering a repeated request -- sub-ms, not a workload.
+				mod = importlib.reload(importlib.import_module(setup))
 				if cache == "cold":
-					run._evict(Path(store), Path(source))  # and the reload dropped every open handle
+					run._evict(Path(store), Path(source))
 
 				def read() -> Any:
 					if name == "scan":
@@ -152,8 +161,12 @@ def sweep(setup: str, sample: Path, work: Path, out: Path, reps: int, only: int 
 			print(f"=== {setup} config {index}: {json.dumps(config)}", flush=True)
 			for name in inputs:
 				store = work / setup / name.replace("/", "__")
-				converted = run._safe(run.step_convert, setup, str(sample / name), str(store), config)
-				emit(**label, input=name, step="convert", **converted)
+				for conv_rep in range(reps):  # timed reps times, the source evicted each time
+					run._evict(sample / name)
+					converted = run._safe(run.step_convert, setup, str(sample / name), str(store), config)
+					emit(**label, input=name, step="convert", rep=conv_rep, **converted)
+					if "error" in converted or "unsupported" in converted:
+						break
 				if "error" in converted or "unsupported" in converted:
 					print(f"   {name}: {converted.get('error') or converted.get('unsupported')}", flush=True)
 					continue
@@ -173,30 +186,42 @@ def decide(files: list[Path]) -> None:
 	for setup in sorted({r["setup"] for r in rows}):
 		mine = [r for r in rows if r["setup"] == setup]
 		configs = {r["config_index"]: r["config"] for r in mine}
-		size = {c: sum(r["bytes"] for r in mine if r["config_index"] == c and r["step"] == "convert" and "bytes" in r)
-				for c in configs}
-		conv = {c: sum(r["seconds"] for r in mine if r["config_index"] == c and r["step"] == "convert" and "seconds" in r)
-				for c in configs}
+		runs: dict[tuple[int, str], list[float]] = {}
+		stored: dict[tuple[int, str], int] = {}
+		for r in mine:
+			if r["step"] == "convert" and "seconds" in r:
+				runs.setdefault((r["config_index"], r["input"]), []).append(r["seconds"])
+				stored[(r["config_index"], r["input"])] = r["bytes"]
+		size = {c: sum(b for (k, _), b in stored.items() if k == c) for c in configs}
+		conv = {c: sum(statistics.median(v) for (k, _), v in runs.items() if k == c) for c in configs}  # per input
 		times: dict[tuple[int, str, str, str], list[float]] = {}
 		wrong: dict[int, int] = {c: 0 for c in configs}
 		for r in mine:
 			if r["step"] == "read" and "seconds" in r:
 				times.setdefault((r["config_index"], r["rec"], r["op"], r["cache"]), []).append(r["seconds"])
 				wrong[r["config_index"]] += not r["ok"]
-		median = {k: statistics.median(v) for k, v in times.items()}
+		# under FLOOR, a ratio is timer noise: 1 ms vs 0.1 ms is not a 10x slowdown anyone sees
+		median = {k: max(FLOOR, statistics.median(v)) for k, v in times.items()}
 		workloads = {k[1:] for k in median}
 		fastest = {w: min(median[(c, *w)] for c in configs if (c, *w) in median) for w in workloads}
 		worst = {c: max((median[(c, *w)] / fastest[w] for w in workloads if (c, *w) in median and fastest[w] > 0),
 						default=float("inf")) for c in configs}
 		complete = [c for c in configs if all((c, *w) in median for w in workloads) and not wrong[c]]
-		feasible = [c for c in complete if size[c] <= 1.10 * min(size[x] for x in complete)
-					and conv[c] <= 2.0 * min(conv[x] for x in complete)]
+		quickest = min(conv[x] for x in complete)
+		small = [c for c in complete if size[c] <= 1.10 * min(size[x] for x in complete)]
+		limit = 2.0
+		feasible = [c for c in small if conv[c] <= limit * quickest]
+		if not feasible and small:
+			# fixed before measuring: no configuration within both limits -> keep the size limit
+			# and widen the conversion limit only as far as the first one that fits needs
+			limit = min(conv[c] for c in small) / quickest
+			feasible = [c for c in small if conv[c] <= limit * quickest]
 		print(f"== {setup}: {len(configs)} configurations, {len(complete)} complete and correct, "
-			  f"{len(feasible)} within the size and conversion limits")
+			  f"{len(feasible)} within the size and conversion limits (conversion limit {limit:.2f}x)")
 		for c in sorted(configs, key=lambda c: (c not in feasible, worst[c])):
 			mark = "CHOSEN" if feasible and c == min(feasible, key=lambda x: (worst[x], size[x])) else \
 				"" if c in feasible else "out: " + ("incomplete/wrong" if c not in complete else
-													  "size" if size[c] > 1.10 * min(size[x] for x in complete) else "conversion")
+													  "size" if c not in small else "conversion")
 			print(f"   [{c:>2}] worst slowdown {worst[c]:6.2f}x  {size[c] / 1e6:9.1f} MB  convert {conv[c]:7.1f} s  "
 				  f"{json.dumps(configs[c]):<95} {mark}")
 

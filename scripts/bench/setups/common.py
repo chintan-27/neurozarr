@@ -201,6 +201,17 @@ def load_config(store: Path) -> dict[str, Any]:
 	return json.loads(path.read_text()) if path.exists() else {}
 
 
+SLAB_BYTES = 64 << 20  # float64 bytes of source per mne get_data call -- as neurozarr's writer reads
+
+
+def slab_samples(n_channels: int, chunk: int) -> int:
+	"""Samples to read from the source per call, the same rule in every setup: ~SLAB_BYTES
+	of float64, a whole number of chunks (at least one), so no chunk is written in pieces
+	(HDF5 then rewrites it, TileDB adds fragments) and no call reads a sliver (mne builds
+	the whole time axis on every call: ~36 ms at 10.9M samples)."""
+	return chunk * max(1, SLAB_BYTES // (8 * max(1, n_channels) * chunk))
+
+
 def int16_calibration(raw: Any) -> tuple[Any, Any] | None:
 	"""Per-channel (scale, offset) turning int16 codes into physical values, when the source
 	holds 16-bit samples -- the rule neurozarr's own writer uses, so every setup packs

@@ -37,13 +37,12 @@ from typing import Any
 import numpy as np
 
 from common import (Rec, Unsupported, clean_json, encode_int16, fresh, in_parts, int16_calibration,  # noqa: F401
-					matches, part_items, rec_id, resolve, save_config)
+					matches, part_items, rec_id, resolve, save_config, slab_samples)
 
 NAME = "tiledb"
 VERSIONING = "built in (per-array timestamps)"
 OPTIONS = {"dtype", "chunk_samples", "codec", "workers"}
 DEFAULTS = {"dtype": "float32", "chunk_samples": "auto", "codec": None, "workers": 1}
-_SLAB = 65536  # samples written at a time
 
 
 def _tiledb() -> Any:
@@ -146,8 +145,9 @@ def _write(source: Path, store: Path, config: dict[str, Any], part: dict[str, An
 								   filters=_filters(config["codec"]))], sparse=False)
 			tiledb.Array.create(uri, schema)
 			with tiledb.open(uri, "w") as arr:
-				for start in range(0, n, _SLAB):  # slab by slab: never the whole recording in memory
-					stop = min(n, start + _SLAB)
+				slab = slab_samples(n_ch, tile)
+				for start in range(0, n, slab):  # slab by slab: never the whole recording in memory
+					stop = min(n, start + slab)
 					physical = raw.get_data(start=start, stop=stop)
 					arr[:, start:stop] = physical.astype(np.float32) if calibration is None else \
 						encode_int16(physical, *calibration)

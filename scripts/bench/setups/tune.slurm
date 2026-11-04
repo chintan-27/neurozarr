@@ -3,7 +3,7 @@
 #SBATCH --account=neurology-dept
 #SBATCH --qos=neurology-dept-b
 #SBATCH --partition=hpg-default
-#SBATCH --cpus-per-task=2
+#SBATCH --cpus-per-task=8
 #SBATCH --mem=32G
 #SBATCH --time=4-00:00:00
 #SBATCH --output=/blue/neurology-dept/chintan.acharya/neurozarr-benchmark/neurozarr-setups/.bench_scratch/tuning_hpg/slurm-%j.out
