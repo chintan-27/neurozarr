@@ -291,3 +291,16 @@ def test_channel_picks_read_the_right_rows():
 		rows = [p % 5 for p in picks]
 		for start, stop in ((0, 400), (50, 150), (10, 20)):
 			assert np.array_equal(rec.data(start=start, stop=stop, picks=picks)[0], stored[rows, start:stop]), (picks, start)
+
+
+def test_encoded_chunks_match_the_whole_recording_across_slabs(monkeypatch):
+	# slabs of 3 chunks over 10.5 chunks: every boundary case (in a slab, between slabs, short last)
+	import mne
+	from neurozarr import writer
+	raw = mne.io.RawArray(np.random.default_rng(0).normal(size=(3, 4200)), mne.create_info(3, 100.0, "eeg"), verbose=False)
+	codec = writer.CodecConfig()
+	layout = writer.recording_layout(raw, codec)
+	monkeypatch.setattr(writer, "_SOURCE_SLAB_BYTES", 8 * 3 * 400 * 3)
+	blocks = list(writer.encoded_chunks(raw, layout, codec, 400))
+	assert [(a, b) for a, b, _ in blocks] == [(s, min(4200, s + 400)) for s in range(0, 4200, 400)]
+	assert np.array_equal(np.concatenate([b for _, _, b in blocks], axis=1), writer.encode_recording(raw, 0, 4200, layout, codec))

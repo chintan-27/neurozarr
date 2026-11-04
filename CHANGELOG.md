@@ -42,6 +42,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Commits ~20% faster (50 to 40 ms for a one-channel correction): index rows are decoded
   a column at a time, and an index blob of unchanged size overwrites its chunk instead of
   re-creating its array.
+- Converting a long recording into small chunks is up to 3x faster (2.2 GB EDF at
+  4096-sample chunks: 154 to 54 s): the source is read ~64 MB per call instead of one
+  chunk per call -- mne rebuilds the recording's whole time axis on every call.
 - Conversion opens each probed file once: the codec plan and the ingest share the opened
   recording (BRAVO subset 0.39 to 0.31 s; on EEGLAB, which loads whole files to open them,
   the second load is gone).

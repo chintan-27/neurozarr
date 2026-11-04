@@ -4,7 +4,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Iterator, cast
 
 import icechunk
 import mne  # type: ignore[import-untyped]  # mne ships no type information
@@ -116,6 +116,26 @@ def encode_recording(raw: "mne.io.BaseRaw", start: int, stop: int, layout: Recor
 		step = 1 << codec.bitround_k
 		data = np.clip(np.round(data.astype(np.int32) / step) * step, -32768, 32767).astype(np.int16)
 	return data
+
+
+# float64 bytes of source read per mne get_data call when writing a recording
+_SOURCE_SLAB_BYTES = 64 << 20
+
+
+def encoded_chunks(raw: "mne.io.BaseRaw", layout: RecordingLayout, codec: "CodecConfig",
+				   step: int) -> "Iterator[tuple[int, int, np.ndarray]]":
+	"""``(start, stop, block)`` for each ``step``-sample chunk of ``raw``, as stored."""
+	# read a slab of chunks per get_data call, not one chunk: mne builds the recording's
+	# whole time axis on every call (~36 ms at 10.9M samples), so one call per 4096-sample
+	# chunk spent 96 of a 172 s conversion there -- the cost grew with length x chunks
+	n = int(raw.n_times)
+	width = step * max(1, _SOURCE_SLAB_BYTES // (8 * max(1, len(raw.ch_names)) * step))
+	for slab in range(0, n, width):
+		end = min(n, slab + width)
+		block = encode_recording(raw, slab, end, layout, codec)
+		for start in range(slab, end, step):
+			stop = min(end, start + step)
+			yield start, stop, np.ascontiguousarray(block[:, start - slab:stop - slab])
 
 
 def recording_chunks(raw: "mne.io.BaseRaw", layout: RecordingLayout, codec: "CodecConfig") -> tuple[int, ...]:
@@ -435,9 +455,7 @@ class Writer:
 			# replacing a recording with one laid out the same way (a correction): write
 			# only the chunks whose values differ -- a version then stores what changed,
 			# not a re-encoded copy of the whole recording (42 MB EDF, one sample: 24 MB)
-			for start in range(0, shape[-1], chunks[-1]):
-				stop = min(shape[-1], start + chunks[-1])
-				encoded = encode_recording(item.raw, start, stop, layout, self._codec)
+			for start, stop, encoded in encoded_chunks(item.raw, layout, self._codec, chunks[-1]):
 				if not np.array_equal(array[:, start:stop], encoded):
 					array[:, start:stop] = encoded
 		else:
@@ -446,9 +464,8 @@ class Writer:
 				filters=self._codec.filters, compressors=compressors,
 				overwrite=True,  # re-converting a source into an existing store replaces it
 			)
-			for start in range(0, shape[-1], chunks[-1]):
-				stop = min(shape[-1], start + chunks[-1])
-				array[:, start:stop] = encode_recording(item.raw, start, stop, layout, self._codec)
+			for start, stop, encoded in encoded_chunks(item.raw, layout, self._codec, chunks[-1]):
+				array[:, start:stop] = encoded
 		self._capture(group.path, "recording",
 					  {k: v for k, v in group.attrs.asdict().items() if k != "_neurozarr_item_type"}, node=array)
 		record_write(array.nbytes)
@@ -499,10 +516,8 @@ class Writer:
 				await util.create_table_async(target, "events", events, {"source": "mne.Raw.annotations"},
 											  array_options=self._table_array_options, absent=True)
 			array = await util.new_array_async(target, "data", metadata)
-			for start in range(0, shape[-1], chunks[-1]):
-				stop = min(shape[-1], start + chunks[-1])
-				await util.write_block_async(array, start, encode_recording(item.raw, start, stop, layout, self._codec),
-											 encoder)
+			for start, _, encoded in encoded_chunks(item.raw, layout, self._codec, chunks[-1]):
+				await util.write_block_async(array, start, encoded, encoder)
 			return array
 
 		array = zarr.Array(group._sync(write()))
