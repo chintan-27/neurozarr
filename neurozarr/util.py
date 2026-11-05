@@ -288,7 +288,28 @@ async def write_block_async(array: AsyncArray[Any], start: int, block: np.ndarra
 	key = array.metadata.encode_chunk_key((0,) * (block.ndim - 1) + (start // chunks[-1],))
 	blosc, unit = encoder
 	raw = np.ascontiguousarray(block, dtype=block.dtype.newbyteorder("<")).reshape(-1).view(np.uint8)
-	await (array.store_path / key).set(_PROTO.buffer.from_bytes(blosc.encode(raw.view(unit))))
+	# off the event loop: numcodecs' Blosc uses its own threads only from the main thread,
+	# and this loop never is, so it compressed on one core (27 ms vs 7 ms a 3 MB chunk);
+	# its encode releases the GIL, so chunks in flight together compress in parallel
+	encoded = await asyncio.to_thread(blosc.encode, raw.view(unit))
+	await (array.store_path / key).set(_PROTO.buffer.from_bytes(encoded))
+
+
+async def write_blocks_async(array: AsyncArray[Any], blocks: Iterable[tuple[int, int, np.ndarray]],
+							 encoder: Any, ahead: int) -> None:
+	"""write_block_async for each ``(start, stop, block)``, up to ``ahead`` at once."""
+	inflight: set[asyncio.Task[None]] = set()
+	try:
+		for start, _, block in blocks:
+			if len(inflight) >= ahead:
+				done, inflight = await asyncio.wait(inflight, return_when=asyncio.FIRST_COMPLETED)
+				for task in done:
+					task.result()
+			inflight.add(asyncio.ensure_future(write_block_async(array, start, block, encoder)))
+		await asyncio.gather(*inflight)
+	finally:
+		for task in inflight:
+			task.cancel()
 
 
 # Tables whose values fit in this many bytes of JSON are stored inline in the table

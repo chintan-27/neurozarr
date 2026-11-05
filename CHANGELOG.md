@@ -45,6 +45,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Converting a long recording into small chunks is up to 3x faster (2.2 GB EDF at
   4096-sample chunks: 154 to 54 s): the source is read ~64 MB per call instead of one
   chunk per call -- mne rebuilds the recording's whole time axis on every call.
+- Converting a large recording is ~2x faster again (same 2.2 GB EDF, 16,384-sample
+  chunks: 56 to 28 s with 8 workers, byte-identical store): chunks compress in parallel
+  -- numcodecs' Blosc compressed on one core off the main thread -- and the source is
+  read without rebuilding mne's time axis, then converted to int16 in place.
 - Conversion opens each probed file once: the codec plan and the ingest share the opened
   recording (BRAVO subset 0.39 to 0.31 s; on EEGLAB, which loads whole files to open them,
   the second load is gone).

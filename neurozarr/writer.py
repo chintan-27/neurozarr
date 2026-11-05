@@ -1,5 +1,6 @@
 import itertools
 import json
+import os
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -104,12 +105,18 @@ def recording_layout(raw: "mne.io.BaseRaw", codec: "CodecConfig") -> RecordingLa
 def encode_recording(raw: "mne.io.BaseRaw", start: int, stop: int, layout: RecordingLayout,
 					 codec: "CodecConfig") -> np.ndarray:
 	"""Samples ``start:stop`` of ``raw`` as stored."""
-	physical = raw.get_data(start=start, stop=stop)
+	# raw[...], not get_data: get_data builds the recording's whole time axis on every call
+	# (~36 ms at 10.9M samples, 5 s of a 2.2 GB EDF's conversion); indexing builds the slice's
+	physical = raw[:, start:stop][0]
 	if layout.dtype != np.dtype("int16"):
 		return physical.astype(layout.dtype)
 	assert layout.scale is not None and layout.offset is not None
-	encoded = np.round((physical - layout.offset[:, None]) / layout.scale[:, None])
-	if not np.isfinite(encoded).all() or encoded.min() < -32768 or encoded.max() > 32767:
+	# one new array, then in place (float64 temporaries were ~1/4 of encoding); not
+	# physical itself: mne copies today, but a view of a preloaded raw's data would be the caller's
+	encoded = physical - layout.offset[:, None]
+	encoded /= layout.scale[:, None]
+	np.rint(encoded, out=encoded)
+	if not (encoded.min() >= -32768 and encoded.max() <= 32767):  # NaN fails both comparisons
 		raise ValidationError("recording samples cannot be represented by their int16 calibration; use dtype='float16'")
 	data = encoded.astype(np.int16)
 	if codec.bitround_k:
@@ -516,8 +523,8 @@ class Writer:
 				await util.create_table_async(target, "events", events, {"source": "mne.Raw.annotations"},
 											  array_options=self._table_array_options, absent=True)
 			array = await util.new_array_async(target, "data", metadata)
-			for start, _, encoded in encoded_chunks(item.raw, layout, self._codec, chunks[-1]):
-				await util.write_block_async(array, start, encoded, encoder)
+			await util.write_blocks_async(array, encoded_chunks(item.raw, layout, self._codec, chunks[-1]),
+										  encoder, os.process_cpu_count() or 1)
 			return array
 
 		array = zarr.Array(group._sync(write()))

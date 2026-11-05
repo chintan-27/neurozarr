@@ -304,3 +304,16 @@ def test_encoded_chunks_match_the_whole_recording_across_slabs(monkeypatch):
 	blocks = list(writer.encoded_chunks(raw, layout, codec, 400))
 	assert [(a, b) for a, b, _ in blocks] == [(s, min(4200, s + 400)) for s in range(0, 4200, 400)]
 	assert np.array_equal(np.concatenate([b for _, _, b in blocks], axis=1), writer.encode_recording(raw, 0, 4200, layout, codec))
+
+
+def test_int16_encoding_matches_the_calibration_and_leaves_the_raw_alone():
+	# encode_recording works in place on its float64 copy; the result and the source must not differ from the formula
+	import mne
+	from neurozarr import writer
+	data = np.random.default_rng(0).normal(size=(2, 500)) * 1e-4
+	raw = mne.io.RawArray(data.copy(), mne.create_info(2, 100.0, "eeg"), verbose=False)
+	scale, offset = np.full(2, 1e-7), np.array([0.0, 1e-5])
+	layout = writer.RecordingLayout(np.dtype("int16"), scale, offset, "test")
+	encoded = writer.encode_recording(raw, 0, 500, layout, writer.CodecConfig())
+	assert np.array_equal(raw.get_data(), data)
+	assert np.array_equal(encoded, np.round((data - offset[:, None]) / scale[:, None]).astype(np.int16))
