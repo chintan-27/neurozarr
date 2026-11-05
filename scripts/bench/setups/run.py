@@ -2,11 +2,12 @@
 
 	python scripts/bench/setups/run.py [--setups s1_neurozarr,s2_bids_datalad,...]
 	    [--inputs bids/bravo,extras/eeg/bdf] [--reps 3] [--out results.jsonl]
-	    [--config '{"codec": {"name": "zstd", "level": 3, "shuffle": "byte"}}']
+	    [--config '{"codec": {"name": "zstd", "level": 3, "shuffle": "byte"}}' | --config tuned]
 
 Without --config every setup runs at its DEFAULTS -- what its users get out of the box.
 With it, the same settings go to every setup; one that cannot take a setting records the
-conversion as unsupported. Every result carries the config the store was built with.
+conversion as unsupported. --config tuned gives each setup its own pick from tuned.json
+(tune.py decide); a setup not listed there runs at its defaults. Every result carries the config the store was built with.
 
 For each input (by default every item of the sample's manifest.tsv) and each setup:
 
@@ -57,6 +58,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 SETUPS = ["s1_neurozarr", "s2_bids_datalad", "s3_nwb_datalad", "s4_hdf5_datalad",
 		  "s5_zarr_datalad", "s6_tiledb", "s7_virtual"]
+TUNED: dict[str, dict[str, Any]] = {k: v for k, v in json.loads((HERE / "tuned.json").read_text()).items() if k[0] != "_"}
 RTOL = 1e-6  # relative to each recording's peak: float32 storage; exact formats score ~0
 SEED = 0
 CRASH_DELAYS = (0.0, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2)  # seconds after the commit starts
@@ -301,7 +303,7 @@ def _safe(fn: Callable[..., Any], *args: Any) -> dict[str, Any]:
 
 
 def run(setups: list[str], inputs: list[str], sample: Path, work: Path, out: Path, reps: int,
-		config: dict[str, Any] | None = None) -> None:
+		config: dict[str, Any] | str | None = None) -> None:
 	with out.open("a") as sink:
 		def emit(**record: Any) -> None:
 			sink.write(json.dumps(record, default=str) + "\n")
@@ -325,8 +327,9 @@ def run(setups: list[str], inputs: list[str], sample: Path, work: Path, out: Pat
 			source = sample / name
 			for setup in setups:
 				store = work / setup / name.replace("/", "__")
-				base = {"setup": setup, "input": name, "config": config or "defaults"}
-				converted = _safe(step_convert, setup, str(source), str(store), config)
+				mine = TUNED.get(setup) if config == "tuned" else config
+				base = {"setup": setup, "input": name, "config": mine or "defaults"}
+				converted = _safe(step_convert, setup, str(source), str(store), mine)
 				emit(**base, step="convert", **converted)
 				if "error" in converted or "unsupported" in converted:
 					continue
@@ -474,7 +477,8 @@ if __name__ == "__main__":
 	ap.add_argument("--work", type=Path, default=ROOT / ".bench_scratch/setups")
 	ap.add_argument("--out", type=Path, default=ROOT / ".bench_scratch/setups/results.jsonl")
 	ap.add_argument("--reps", type=int, default=3)
-	ap.add_argument("--config", type=json.loads, help="JSON settings for every setup (default: each one's DEFAULTS)")
+	ap.add_argument("--config", type=lambda v: v if v == "tuned" else json.loads(v),
+					help="JSON settings for every setup, or 'tuned' (default: each one's DEFAULTS)")
 	a = ap.parse_args()
 	a.work.mkdir(parents=True, exist_ok=True)
 	run(a.setups.split(","), a.inputs.split(",") if a.inputs else _default_inputs(a.sample, a.tier),

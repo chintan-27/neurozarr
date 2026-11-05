@@ -1,0 +1,8 @@
+{
+	"_source": "tune.py decide on sweeps 49532914-17 (2026-11-05); s5 takes s1's; s2 and s7 have nothing to tune",
+	"s1_neurozarr": {"dtype": "int16", "chunk_samples": 16384, "codec": {"name": "blosc-zstd", "level": 5, "shuffle": "bit"}, "workers": 8},
+	"s3_nwb_datalad": {"dtype": "int16", "chunk_samples": 16384, "codec": {"name": "blosc-zstd", "level": 5, "shuffle": "bit"}, "workers": 8, "chunk_cache_mb": 64},
+	"s4_hdf5_datalad": {"dtype": "int16", "chunk_samples": 4096, "codec": {"name": "blosc-zstd", "level": 5, "shuffle": "bit"}, "workers": 8, "chunk_cache_mb": 64},
+	"s5_zarr_datalad": {"dtype": "int16", "chunk_samples": 16384, "codec": {"name": "blosc-zstd", "level": 5, "shuffle": "bit"}, "workers": 8},
+	"s6_tiledb": {"dtype": "int16", "chunk_samples": 16384, "codec": {"name": "zstd", "level": 3, "shuffle": "bit"}, "workers": 8}
+}
