@@ -517,7 +517,8 @@ def decode_nwb(path: Path, entities: Entities, name: str, meta: dict[str, Any]) 
 				yield Recording(Entities(entities.sub, entities.ses, entities.datatype, extra),
 								mne.io.RawArray(data.T, info, verbose=False),
 								clean_nan({**meta, "_neurozarr_decoder": "pynwb", "nwb_type": type(obj).__name__,
-										   "nwb_path": obj.name, "units": str(obj.unit),
+										   "nwb_path": obj.name, "nwb_dataset": getattr(obj.data, "name", None),
+										   "units": str(obj.unit),
 										   "starting_time_s": float(obj.starting_time or 0.0)}))
 			elif isinstance(obj, DynamicTable) and len(obj) > 0:
 				yield Table(entities, f"{name}_{label}", _cells(obj.to_dataframe().reset_index()),
