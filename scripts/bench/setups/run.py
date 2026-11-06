@@ -23,7 +23,7 @@ For each input (by default every item of the sample's manifest.tsv) and each set
 5. version     a 10 s correction of one channel, committed; reverted; a metadata edit,
                committed; reading the first version; diffing first and last. Time and
                bytes added to the store for each; every read checked
-6. crash       the correction + commit killed at several points (fresh copy of the store
+6. crash       (skip with --no-crash) the correction + commit killed at several points (fresh copy of the store
                each time); then: does it open, and does the window read old, new, or
                something else
 
@@ -303,7 +303,7 @@ def _safe(fn: Callable[..., Any], *args: Any) -> dict[str, Any]:
 
 
 def run(setups: list[str], inputs: list[str], sample: Path, work: Path, out: Path, reps: int,
-		config: dict[str, Any] | str | None = None) -> None:
+		config: dict[str, Any] | str | None = None, crash: bool = True) -> None:
 	with out.open("a") as sink:
 		def emit(**record: Any) -> None:
 			sink.write(json.dumps(record, default=str) + "\n")
@@ -332,11 +332,13 @@ def run(setups: list[str], inputs: list[str], sample: Path, work: Path, out: Pat
 				converted = _safe(step_convert, setup, str(source), str(store), mine)
 				emit(**base, step="convert", **converted)
 				if "error" in converted or "unsupported" in converted:
+					_discard(store)
 					continue
 				fidelity = _safe(step_fidelity, setup, str(source), str(store))
 				emit(**base, step="fidelity", **fidelity)
 				recs = _safe(_recordings, setup, str(store))
 				if not isinstance(recs, list) or not recs:
+					_discard(store)
 					continue
 				targets = _targets(recs)
 				for rid, n_samples in targets:
@@ -352,7 +354,17 @@ def run(setups: list[str], inputs: list[str], sample: Path, work: Path, out: Pat
 				versioned = _safe(step_version, setup, str(store), targets[0][0])
 				for result in versioned if isinstance(versioned, list) else [versioned]:
 					emit(**base, step="version", rec=targets[0][0], **result)
-				_crash(setup, store, targets[0][0], base, emit)
+				if crash:
+					_crash(setup, store, targets[0][0], base, emit)
+				_discard(store)
+
+
+def _discard(store: Path) -> None:
+	"""A store and its version checkouts, once measured: a job keeps one store on disk at a time."""
+	from common import remove
+	remove(store)
+	for checkout in store.parent.glob(f"{store.name}@*"):
+		remove(checkout)
 
 
 def _recordings(setup: str, store: str) -> list[tuple[str, int]]:
@@ -373,10 +385,10 @@ def _entities(rid: str) -> dict[str, str]:
 
 
 def _crash(setup: str, store: Path, rid: str, base: dict[str, Any], emit: Callable[..., None]) -> None:
-	from common import remove
 	"""Kill a correction's commit at each delay, then retry it, the way a user would after
 	a crash. Every trial gets its own copy of the store and its own local state folder
 	(neurozarr keeps staging per store path, outside the store), so no trial sees another's."""
+	from common import remove
 	window = _safe(_crash_window, setup, str(store), rid)
 	if "error" in window or "unsupported" in window:
 		emit(**base, step="crash", **window)
@@ -435,6 +447,8 @@ def _crash(setup: str, store: Path, rid: str, base: dict[str, Any], emit: Callab
 			 finished_before_kill=finished, child_exit=proc.returncode,
 			 **({"child_error": child_error} if child_error else {}), **after,
 			 retry_outcome=recovered.get("outcome"), **({"retry_error": retry_error} if retry_error else {}))
+		remove(trial)  # one copy on disk at a time
+		remove(files / f"state{i}")
 	remove(files)
 
 
@@ -477,9 +491,11 @@ if __name__ == "__main__":
 	ap.add_argument("--work", type=Path, default=ROOT / ".bench_scratch/setups")
 	ap.add_argument("--out", type=Path, default=ROOT / ".bench_scratch/setups/results.jsonl")
 	ap.add_argument("--reps", type=int, default=3)
+	ap.add_argument("--no-crash", action="store_true",
+					help="skip the crash test (it copies the store: run it on small inputs only)")
 	ap.add_argument("--config", type=lambda v: v if v == "tuned" else json.loads(v),
 					help="JSON settings for every setup, or 'tuned' (default: each one's DEFAULTS)")
 	a = ap.parse_args()
 	a.work.mkdir(parents=True, exist_ok=True)
 	run(a.setups.split(","), a.inputs.split(",") if a.inputs else _default_inputs(a.sample, a.tier),
-		a.sample, a.work, a.out, a.reps, a.config)
+		a.sample, a.work, a.out, a.reps, a.config, crash=not a.no_crash)
