@@ -566,8 +566,12 @@ class _NwbRaw(mne.io.BaseRaw):
 		import h5py  # type: ignore[import-untyped]
 		extra = self._raw_extras[fi]
 		with h5py.File(self.filenames[fi], "r") as f:
-			one = _nwb_physical(f[extra["dataset"]][start:stop], extra["scale"]).T[idx]
-		data[:] = mult @ one if mult is not None else one * cals  # mne's calibration step (cals are 1 here)
+			stored = f[extra["dataset"]]
+			step = max(1, (1 << 22) // max(1, int(np.prod(stored.shape[1:]))))  # ~32 MB of float64 per block
+			for a in range(start, stop, step):  # block by block: a full read holds only `data` itself
+				b = min(stop, a + step)
+				one = _nwb_physical(stored[a:b], extra["scale"]).T[idx]
+				data[:, a - start:b - start] = mult @ one if mult is not None else one * cals  # cals are 1 here
 
 
 def _unique_label(label: str, used: set[str]) -> str:

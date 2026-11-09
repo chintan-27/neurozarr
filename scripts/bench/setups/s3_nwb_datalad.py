@@ -260,12 +260,14 @@ def recordings(store: Path) -> list[Rec]:
 def _physical(series: Any, rows: np.ndarray, channels: list[int] | None) -> np.ndarray:
 	"""Codes or values (samples x channels) as physical values, channels x samples:
 	NWB's data x conversion x channel_conversion + offset."""
-	values = np.asarray(rows, dtype=np.float64).T
-	if series.channel_conversion is None:
-		return values * series.conversion + series.offset
-	gain = np.asarray(series.channel_conversion, dtype=np.float64) * series.conversion
-	gain = gain if channels is None else gain[channels]
-	return values * gain[:, None] + series.offset
+	values = np.asarray(rows, dtype=np.float64)  # h5py hands back a fresh array: scaled in place: a full read is ~4x the file
+	gain: Any = series.conversion
+	if series.channel_conversion is not None:
+		gain = np.asarray(series.channel_conversion, dtype=np.float64) * series.conversion
+		gain = gain if channels is None else gain[channels]
+	values *= gain
+	values += series.offset
+	return values.T
 
 
 def read(store: Path, rec_id: str, start: int | None = None, stop: int | None = None,
