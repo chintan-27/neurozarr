@@ -110,18 +110,36 @@ def _source_raws(source: Path) -> dict[str, Any]:
 	return {rec_id(i): i.raw for i in source_items(source) if isinstance(i, Recording)}
 
 
-def _rel_err(got: np.ndarray, want: np.ndarray) -> float:
-	"""Largest error relative to the reference's peak. A missing value (NaN -- an eye
+WINDOW = 1 << 25  # values per compared window (256 MB as float64): a Neuropixels series is tens of GB
+
+
+def _windows(raw: Any) -> list[tuple[int, int]]:
+	step = max(1, WINDOW // max(1, raw.info["nchan"]))
+	return [(a, min(raw.n_times, a + step)) for a in range(0, raw.n_times, step)]
+
+
+def _err_peak(got: np.ndarray, want: np.ndarray) -> tuple[float, float]:
+	"""(largest error, reference peak) of one block. A missing value (NaN -- an eye
 	tracker's blinks) must be missing in the same places; it is not an error there."""
 	got, want = np.asarray(got, dtype=np.float64), np.asarray(want, dtype=np.float64)
 	if got.shape != want.shape or not np.array_equal(np.isnan(got), np.isnan(want)):
-		return float("inf")
+		return float("inf"), 0.0
 	present = ~np.isnan(want)
 	if not present.any():
-		return 0.0
-	peak = float(np.abs(want[present]).max())
-	err = float(np.abs(got[present] - want[present]).max())
+		return 0.0, 0.0
+	return float(np.abs(got[present] - want[present]).max()), float(np.abs(want[present]).max())
+
+
+def _rel(parts: Any) -> float:
+	"""Largest error relative to the reference's peak, over blocks compared one at a time."""
+	err, peak = 0.0, 0.0
+	for e, p in parts:
+		err, peak = max(err, e), max(peak, p)
 	return err / peak if peak else err
+
+
+def _rel_err(got: np.ndarray, want: np.ndarray) -> float:
+	return _rel([_err_peak(got, want)])
 
 
 def step_convert(setup: str, source: str, store: str, config: dict[str, Any] | None) -> dict[str, Any]:
@@ -134,12 +152,14 @@ def step_convert(setup: str, source: str, store: str, config: dict[str, Any] | N
 def step_fidelity(setup: str, source: str, store: str) -> dict[str, Any]:
 	mod = _setup(setup)
 	want = _source_raws(Path(source))
-	have = {r.id for r in mod.recordings(Path(store))}
+	shapes = {r.id: (r.n_channels, r.n_samples) for r in mod.recordings(Path(store))}
+	have = set(shapes)
 	worst, bad = 0.0, []
 	for rid, raw in want.items():
 		if rid not in have:
 			continue
-		err = _rel_err(mod.read(Path(store), rid), raw.get_data())
+		err = float("inf") if shapes[rid] != (raw.info["nchan"], raw.n_times) else \
+			_rel(_err_peak(mod.read(Path(store), rid, start=a, stop=b), raw[:, a:b][0]) for a, b in _windows(raw))
 		worst = max(worst, err)
 		if err > RTOL:
 			bad.append(f"{rid}: {err:.1e}")
@@ -153,7 +173,7 @@ def step_read(setup: str, source: str, store: str, rid: str, op: str, cache: str
 	n, sfreq = raw.n_times, raw.info["sfreq"]
 	rng = random.Random(f"{SEED}:{rid}")
 	if op == "full":
-		args, want = {}, raw.get_data()
+		args, want = {}, None  # compared window by window: the whole reference would double the memory
 	elif op == "window":
 		size = max(1, int(sfreq))
 		start = rng.randrange(0, max(1, n - size))
@@ -179,8 +199,13 @@ def step_read(setup: str, source: str, store: str, rid: str, op: str, cache: str
 	else:
 		run()  # warm-up: the measured call finds everything cached
 	got, m = _measured(run)
-	want = np.nansum(raw.get_data(), axis=1) if op == "scan" else want
-	err = _rel_err(got, want)
+	if op == "full":
+		err = float("inf") if np.shape(got) != (raw.info["nchan"], n) else \
+			_rel(_err_peak(got[:, a:b], raw[:, a:b][0]) for a, b in _windows(raw))
+	else:
+		if op == "scan":
+			want = sum(np.nansum(raw[:, a:b][0], axis=1) for a, b in _windows(raw))
+		err = _rel_err(got, want)
 	# bool(): a numpy bool is written to JSON as the text "True"
 	return {**m, "rel_err": err, "ok": bool(err <= (RTOL * max(1, n) if op == "scan" else RTOL))}
 
@@ -407,7 +432,8 @@ def _crash(setup: str, store: Path, rid: str, base: dict[str, Any], emit: Callab
 	def child(trial: Path, env: dict[str, str]) -> subprocess.Popen[str]:
 		return subprocess.Popen([sys.executable, __file__, "--crash-child", setup, str(trial), rid,
 								 str(window["start"]), str(files / "values.npy")],
-								stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+								stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+								start_new_session=True)  # its own process group: a crash takes git-annex too
 
 	def failure(proc: subprocess.Popen[str]) -> str:
 		if proc.returncode in (0, -signal.SIGKILL):
@@ -435,8 +461,8 @@ def _crash(setup: str, store: Path, rid: str, base: dict[str, Any], emit: Callab
 		started = proc.stdout.readline().strip() == "committing"  # blocks until the commit begins
 		time.sleep(delay)
 		finished = proc.poll() is not None
-		if not finished:
-			proc.send_signal(signal.SIGKILL)
+		if not finished:  # the whole group, as a crash would: helpers left running kept writing to the store
+			os.killpg(proc.pid, signal.SIGKILL)
 		proc.wait()
 		after = check(trial, env)
 		retry = child(trial, env)  # the user runs the same correction again
