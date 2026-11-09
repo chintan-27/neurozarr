@@ -657,7 +657,7 @@ class Repo:
 		subjects -- and no two processes ever write one session."""
 		try:
 			source = cast(Any, reader)
-			count = workers or os.process_cpu_count() or 1
+			count = workers or util.cpu_count()
 			if hasattr(source, "units"):
 				# what lies outside every unit (dataset, subject, session metadata) first,
 				# here, so workers see it -- and never create those groups themselves

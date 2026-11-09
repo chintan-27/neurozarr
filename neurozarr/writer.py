@@ -1,6 +1,5 @@
 import itertools
 import json
-import os
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -524,7 +523,7 @@ class Writer:
 											  array_options=self._table_array_options, absent=True)
 			array = await util.new_array_async(target, "data", metadata)
 			await util.write_blocks_async(array, encoded_chunks(item.raw, layout, self._codec, chunks[-1]),
-										  encoder, os.process_cpu_count() or 1)
+										  encoder, util.cpu_count())
 			return array
 
 		array = zarr.Array(group._sync(write()))

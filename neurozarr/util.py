@@ -1,6 +1,7 @@
 import asyncio
 import inspect
 import json
+import os
 import queue
 import threading
 import hashlib
@@ -293,6 +294,15 @@ async def write_block_async(array: AsyncArray[Any], start: int, block: np.ndarra
 	# its encode releases the GIL, so chunks in flight together compress in parallel
 	encoded = await asyncio.to_thread(blosc.encode, raw.view(unit))
 	await (array.store_path / key).set(_PROTO.buffer.from_bytes(encoded))
+
+
+def cpu_count() -> int:
+	"""Cores this process may run on (its CPU affinity, e.g. a Slurm allocation), not the
+	machine's; ``os.process_cpu_count`` does this from Python 3.13 only."""
+	try:
+		return len(os.sched_getaffinity(0))
+	except AttributeError:  # macOS, Windows
+		return os.cpu_count() or 1
 
 
 async def write_blocks_async(array: AsyncArray[Any], blocks: Iterable[tuple[int, int, np.ndarray]],
