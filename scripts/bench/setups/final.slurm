@@ -1,7 +1,7 @@
 #!/bin/bash
 #SBATCH --job-name=nz-final
 #SBATCH --account=neurology-dept
-#SBATCH --qos=neurology-dept-b
+#SBATCH --qos=neurology-dept
 #SBATCH --partition=hpg-default
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=128G
