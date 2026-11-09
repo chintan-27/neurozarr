@@ -18,14 +18,16 @@
 #
 #	sbatch scripts/bench/setups/final.slurm
 #	sbatch --array=3 scripts/bench/setups/final.slurm    # one task again
+#	sbatch --export=ALL,DATA=<dir>,OUT=<dir> --output=<dir>/slurm-%A_%a.out --time=12:00:00 \
+#		scripts/bench/setups/final.slurm                    # the pilot: one subject per dataset
 
 set -uo pipefail
 REPO=/blue/neurology-dept/chintan.acharya/neurozarr-benchmark/neurozarr-setups
-DATA=/blue/neurology-dept/chintan.acharya/neurozarr-benchmark/datasets
+DATA=${DATA:-/blue/neurology-dept/chintan.acharya/neurozarr-benchmark/datasets}
 cd "$REPO"
 PY=$REPO/.venv/bin/python
 export PATH="$REPO/.venv/bin:$REPO/../neurozarr/.venv/bin:$PATH"  # this venv; the older one only for git-annex
-OUT=.bench_scratch/final_hpg
+OUT=${OUT:-.bench_scratch/final_hpg}
 mkdir -p "$OUT"
 
 SETUPS=(s1_neurozarr s2_bids_datalad s3_nwb_datalad s4_hdf5_datalad s5_zarr_datalad s6_tiledb s7_virtual)
