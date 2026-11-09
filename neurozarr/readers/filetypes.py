@@ -372,11 +372,28 @@ def decode_file(path: Path, entities: Entities, name: str, meta: dict[str, Any],
 		if kind.startswith("neo:"):
 			yield from _neo_items(path, kind[4:], entities, meta, prefix)
 		else:
-			yield Recording(entities, _wav(path) if kind == "wav" else open_raw(path, kind), meta, prefix)
-	elif unclaimed is UnclaimedPolicy.EMBED:
+			try:
+				raw = _wav(path) if kind == "wav" else open_raw(path, kind)
+			except ValueError as exc:
+				# a FIF with no recording in it -- MaxFilter's crosstalk file (BIDS
+				# acq-crosstalk), a -trans or -ave file -- is kept like any unread file
+				if ext != ".fif" or "measurement data" not in str(exc):
+					raise
+				yield from _unclaimed(path, entities, name, meta, unclaimed, prefix)
+				return
+			yield Recording(entities, raw, meta, prefix)
+	else:
+		yield from _unclaimed(path, entities, name, meta, unclaimed, prefix)
+
+
+def _unclaimed(path: Path, entities: Entities, name: str, meta: dict[str, Any], unclaimed: UnclaimedPolicy,
+			   prefix: tuple[str, ...]) -> Iterator[Item]:
+	"""A file no reader turns into data: its bytes (``embed``) or a reference to it."""
+	from dataclasses import replace
+	if unclaimed is UnclaimedPolicy.EMBED:
 		yield from (replace(i, prefix=prefix) for i in decode_embed(path, entities, name, meta))
 	else:
-		yield ExternalFile(entities, name, path, reader_hint=f"install or register a reader for {ext!r}",
+		yield ExternalFile(entities, name, path, reader_hint=f"install or register a reader for {true_ext(path)!r}",
 						   meta=meta, prefix=prefix)
 
 
@@ -507,15 +524,17 @@ def decode_nwb(path: Path, entities: Entities, name: str, meta: dict[str, Any]) 
 				if rate is None and obj.timestamps is not None and len(obj.timestamps) > 1:
 					steps = np.diff(np.asarray(obj.timestamps[:]))
 					rate = 1 / float(np.median(steps)) if np.allclose(steps, steps[0], rtol=1e-6) else None
-				data = np.asarray(obj.data[:], dtype=np.float64)
-				if rate is None or data.ndim > 2 or data.size == 0:
+				shape = tuple(obj.data.shape)
+				if rate is None or len(shape) > 2 or 0 in shape:
 					continue  # ponytail: irregular or >2-D series (images) are not stored yet
-				data = data[:, None] if data.ndim == 1 else data
-				data = data * float(obj.conversion) + float(getattr(obj, "offset", 0.0) or 0.0)
-				info = mne.create_info([f"ch{i:03d}" for i in range(data.shape[1])], float(rate), "misc")
+				info = mne.create_info([f"ch{i:03d}" for i in range(shape[1] if len(shape) == 2 else 1)],
+									   float(rate), "misc")
+				scale = (float(obj.conversion), float(getattr(obj, "offset", 0.0) or 0.0))
 				extra = {**entities.extra, "recording": label}
-				yield Recording(Entities(entities.sub, entities.ses, entities.datatype, extra),
-								mne.io.RawArray(data.T, info, verbose=False),
+				dataset = getattr(obj.data, "name", None)
+				raw = (_NwbRaw(path, dataset, shape[0], info, scale) if dataset is not None else
+					   mne.io.RawArray(_nwb_physical(np.asarray(obj.data[:]), scale).T, info, verbose=False))
+				yield Recording(Entities(entities.sub, entities.ses, entities.datatype, extra), raw,
 								clean_nan({**meta, "_neurozarr_decoder": "pynwb", "nwb_type": type(obj).__name__,
 										   "nwb_path": obj.name, "nwb_dataset": getattr(obj.data, "name", None),
 										   "units": str(obj.unit),
@@ -523,6 +542,32 @@ def decode_nwb(path: Path, entities: Entities, name: str, meta: dict[str, Any]) 
 			elif isinstance(obj, DynamicTable) and len(obj) > 0:
 				yield Table(entities, f"{name}_{label}", _cells(obj.to_dataframe().reset_index()),
 							{**meta, "_neurozarr_decoder": "pynwb", "nwb_type": type(obj).__name__})
+
+
+def _nwb_physical(stored: np.ndarray, scale: tuple[float, float]) -> np.ndarray:
+	"""Samples x channels in physical units: stored x conversion + offset (float64)."""
+	data = np.asarray(stored, dtype=np.float64)
+	data = data[:, None] if data.ndim == 1 else data
+	data *= scale[0]  # in place: a Neuropixels series is tens of GB as float64
+	data += scale[1]
+	return data
+
+
+class _NwbRaw(mne.io.BaseRaw):
+	"""An NWB TimeSeries read on demand from its HDF5 dataset, as mne reads EDF or FIF:
+	a whole series in memory would be ~4x its file size as float64."""
+
+	def __init__(self, path: Path, dataset: str, n_times: int, info: Any, scale: tuple[float, float]) -> None:
+		super().__init__(info, preload=False, filenames=[str(path)], last_samps=[n_times - 1], orig_format="double",
+						 raw_extras=[{"dataset": dataset, "scale": scale}], verbose=False)
+
+	def _read_segment_file(self, data: np.ndarray, idx: Any, fi: int, start: int, stop: int, cals: Any,
+						   mult: Any) -> None:
+		import h5py  # type: ignore[import-untyped]
+		extra = self._raw_extras[fi]
+		with h5py.File(self.filenames[fi], "r") as f:
+			one = _nwb_physical(f[extra["dataset"]][start:stop], extra["scale"]).T[idx]
+		data[:] = mult @ one if mult is not None else one * cals  # mne's calibration step (cals are 1 here)
 
 
 def _unique_label(label: str, used: set[str]) -> str:

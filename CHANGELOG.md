@@ -55,6 +55,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- NWB time series are read on demand from the file, as EDF and FIF already were: a raw
+  Neuropixels series used to be loaded whole as float64, ~4x its file size (an 8.4 GB
+  file needed over 100 GB of memory).
+- A `.fif` holding no recording (MaxFilter's crosstalk file, BIDS `acq-crosstalk`) no
+  longer stops a BIDS MEG conversion; it is kept like any file no reader turns into data.
+- Python 3.12: parallel conversion no longer calls `os.process_cpu_count` (3.13+).
 - A commit killed partway could leave a store that read fine but could never be written
   again ("object not found" on every later open for writing): the staging area still
   named a fork whose snapshot the commit had already deleted. Commits are now journaled

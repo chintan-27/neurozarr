@@ -145,3 +145,15 @@ def test_missing_optional_library_names_the_extra(tmp_path, monkeypatch):
 	monkeypatch.setattr(builtins, "__import__", no_tifffile)
 	with pytest.raises(UnsupportedFormatError, match=r"neurozarr\[formats\]"):
 		_one(tmp_path / "a.tif")
+
+
+def test_a_fif_without_a_recording_is_kept_as_a_file_not_an_error(tmp_path):
+	"""BIDS MEG ships MaxFilter's crosstalk file as acq-crosstalk_meg.fif: FIF, but no raw data."""
+	import mne
+	from neurozarr.items import ExternalFile
+	from neurozarr.readers.filetypes import UnclaimedPolicy
+	path = tmp_path / "sub-01_acq-crosstalk_meg.fif"
+	mne.write_trans(path, mne.transforms.Transform("head", "mri"))
+	assert isinstance(_one(path, "meg"), ExternalFile)
+	[embedded] = decode_file(path, ENT, "meg", {}, UnclaimedPolicy.EMBED)
+	assert isinstance(embedded, Array) and embedded.data.tobytes() == path.read_bytes()
