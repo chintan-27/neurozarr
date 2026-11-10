@@ -352,11 +352,15 @@ def _physical(group: Any, start: int | None, stop: int | None, channels: list[in
 		digital = data[slice(start, stop)][None][rows]
 	else:
 		digital = data.oindex[slice(start, stop), rows].T
-	digital = np.asarray(digital, dtype=np.float64)
+	values = np.array(digital, dtype=np.float64)  # one copy, scaled in place: a full read is ~4x the file
+	del digital
 	scale, offset, gain = (np.array(group.attrs[k]) for k in ("data_scale", "data_offset", "data_gain"))
 	if channels is not None:
 		scale, offset, gain = scale[channels], offset[channels], gain[channels]
-	return (digital * scale[:, None] + offset[:, None]) * gain[:, None]  # in mne's order: exact, not just close
+	values *= scale[:, None]  # in mne's order: exact, not just close
+	values += offset[:, None]
+	values *= gain[:, None]
+	return values
 
 
 def read(store: Path, rec_id: str, start: int | None = None, stop: int | None = None,
