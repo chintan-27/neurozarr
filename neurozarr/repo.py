@@ -71,7 +71,9 @@ def _ingest_unit(job: tuple[Any, ...]) -> tuple[str, util.Spilled, set[str], dic
 	sub, base, reader, plan, codec, policy, log_level, spill_dir = job
 	if log_level < logging.WARNING:  # spawn starts with no logging setup; mirror the parent's
 		set_verbosity(log_level)
-	overlay = util.OverlayStore(pickle.loads(base).store)
+	handle, spill = tempfile.mkstemp(dir=spill_dir, suffix=".spill")
+	os.close(handle)
+	overlay = util.OverlayStore(pickle.loads(base).store, Path(spill))
 	writer = Writer(cast(Any, SimpleNamespace(store=overlay)), codec, sub)
 	writer.plan = plan  # the parent's plan: probed once, never re-learned per worker
 	for item in reader.read():
@@ -85,10 +87,7 @@ def _ingest_unit(job: tuple[Any, ...]) -> tuple[str, util.Spilled, set[str], dic
 		else:
 			writer.dispatch(item, policy)
 	writer._flush()
-	# ponytail: a unit's encoded bytes sit in this worker's memory until spilled; spill in
-	# OverlayStore.set if one unit ever outgrows a worker's RAM
-	spilled = overlay.spill(Path(tempfile.mkstemp(dir=spill_dir, suffix=".spill")[1]))
-	return sub, spilled, overlay.deleted, writer.captured
+	return sub, overlay.spill(), overlay.deleted, writer.captured
 
 
 @contextmanager

@@ -19,6 +19,7 @@ import zarr
 from zarr.codecs import BloscCodec
 from zarr.core.array import AsyncArray
 from zarr.core.buffer import default_buffer_prototype
+from zarr.storage._utils import _normalize_byte_range_index
 from zarr.core.group import AsyncGroup, GroupMetadata
 from zarr.core.metadata.v3 import ArrayV3Metadata
 from zarr.storage import MemoryStore
@@ -439,10 +440,15 @@ class OverlayStore(MemoryStore):
 	staged session, so it decides "does this exist?" exactly as a serial ingest would;
 	the parent then replays :meth:`written` and :attr:`deleted` (``Writer.replay``)."""
 
-	def __init__(self, base: Any) -> None:
+	def __init__(self, base: Any, spill: Path | None = None) -> None:
 		super().__init__()
 		self._base = base
 		self.deleted: set[str] = set()  # base keys deleted here
+		# chunks go to this file as they are written, so a worker holds about one slab,
+		# not a whole recording's encoded bytes; node documents stay in memory
+		self._spill = spill
+		self._spill_file = open(spill, "wb") if spill is not None else None
+		self._spilled: dict[str, tuple[int, int]] = {}
 
 	def __eq__(self, other: object) -> bool:
 		return self is other
@@ -450,6 +456,10 @@ class OverlayStore(MemoryStore):
 	__hash__ = object.__hash__
 
 	async def get(self, key: str, prototype: Any = None, byte_range: Any = None) -> Any:
+		if key in self._spilled:
+			value = (prototype or default_buffer_prototype()).buffer.from_bytes(self._read_spilled(key))
+			start, stop = _normalize_byte_range_index(value, byte_range)
+			return value[start:stop]
 		if key in self._store_dict:
 			return await super().get(key, prototype, byte_range)
 		if key in self.deleted:
@@ -457,17 +467,35 @@ class OverlayStore(MemoryStore):
 		return await self._base.get(key, prototype or default_buffer_prototype(), byte_range)
 
 	async def exists(self, key: str) -> bool:
-		return key in self._store_dict or (key not in self.deleted and await self._base.exists(key))
+		return key in self._store_dict or key in self._spilled or (key not in self.deleted and await self._base.exists(key))
 
 	async def set(self, key: str, value: Any, byte_range: Any = None) -> None:
 		self.deleted.discard(key)
+		if self._spill_file is not None and not key.endswith("zarr.json") and byte_range is None:
+			self._store_dict.pop(key, None)
+			data = value.to_bytes()
+			self._spilled[key] = (self._spill_file.tell(), len(data))  # a rewrite appends; the index moves
+			self._spill_file.write(data)
+			return
+		if key in self._spilled:  # a partial write into a spilled value: back into memory first
+			self._store_dict[key] = default_buffer_prototype().buffer.from_bytes(self._read_spilled(key))
+			del self._spilled[key]
 		await super().set(key, value, byte_range)
+
+	def _read_spilled(self, key: str) -> bytes:
+		assert self._spill_file is not None and self._spill is not None
+		self._spill_file.flush()
+		offset, length = self._spilled[key]
+		with open(self._spill, "rb") as f:
+			f.seek(offset)
+			return f.read(length)
 
 	async def set_if_not_exists(self, key: str, value: Any) -> None:
 		if not await self.exists(key):
 			await self.set(key, value)
 
 	async def delete(self, key: str) -> None:
+		self._spilled.pop(key, None)
 		await super().delete(key)
 		if await self._base.exists(key):
 			self.deleted.add(key)
@@ -477,15 +505,17 @@ class OverlayStore(MemoryStore):
 			yield key
 
 	async def list_prefix(self, prefix: str) -> Any:
-		for key in list(self._store_dict):
+		for key in [*self._store_dict, *self._spilled]:
 			if key.startswith(prefix):
 				yield key
 		async for key in _listing(lambda: self._base.list_prefix(prefix)):
-			if key not in self._store_dict and key not in self.deleted:
+			if key not in self._store_dict and key not in self._spilled and key not in self.deleted:
 				yield key
 
 	async def list_dir(self, prefix: str) -> Any:
 		names = {name async for name in super().list_dir(prefix)}
+		base = prefix.rstrip("/") + "/" if prefix.rstrip("/") else ""
+		names |= {key[len(base):].split("/")[0] for key in self._spilled if key.startswith(base)}
 		base = prefix.rstrip("/") + "/" if prefix.rstrip("/") else ""
 		# ponytail: a base child counts as deleted when its zarr.json is -- what zarr's
 		# node deletes leave behind; a store with stray non-node keys would need a scan
@@ -498,18 +528,19 @@ class OverlayStore(MemoryStore):
 		"""Every key written here."""
 		return {key: value.to_bytes() for key, value in self._store_dict.items()}
 
-	def spill(self, path: Path) -> "Spilled":
-		"""Every key written here, moved into the file ``path`` one value at a time.
-		A worker hands the parent this, not :meth:`written`: a whole recording's bytes
-		pickled through a pipe took ~3x its size in the worker, and a worker killed
-		mid-send left the parent waiting forever on the rest of the message."""
-		index: dict[str, tuple[int, int]] = {}
-		with open(path, "wb") as f:
-			for key in list(self._store_dict):
-				value = self._store_dict.pop(key).to_bytes()
-				index[key] = (f.tell(), len(value))
-				f.write(value)
-		return Spilled(path, index)
+	def spill(self) -> "Spilled":
+		"""Every key written here, in the spill file (the chunks already are) -- what a
+		worker hands the parent, not :meth:`written`: a whole recording's bytes pickled
+		through a pipe took ~3x its size in the worker, and a worker killed mid-send left
+		the parent waiting forever on the rest of the message."""
+		assert self._spill_file is not None and self._spill is not None, "made without a spill file"
+		for key in list(self._store_dict):
+			data = self._store_dict.pop(key).to_bytes()
+			self._spilled[key] = (self._spill_file.tell(), len(data))
+			self._spill_file.write(data)
+		self._spill_file.close()
+		self._spill_file = None
+		return Spilled(self._spill, self._spilled)
 
 
 class Spilled(Mapping[str, bytes]):

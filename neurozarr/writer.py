@@ -737,8 +737,15 @@ class Writer:
 				await store.delete(key)
 			# two calls: within one, icechunk may land a chunk before its array's document
 			for part in (documents, keys[len(documents):]):
-				for start in range(0, len(part), 512):
-					await util.set_many(store, [item(key) for key in part[start:start + 512]])
+				batch, size = [], 0
+				for key in part:  # up to 512 keys or ~64 MB at a time
+					batch.append(item(key))
+					size += len(batch[-1][1])
+					if len(batch) == 512 or size >= 1 << 26:
+						await util.set_many(store, batch)
+						batch, size = [], 0
+				if batch:
+					await util.set_many(store, batch)
 
 		self._root._sync(apply())
 		self._reset_paths()
