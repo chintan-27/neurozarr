@@ -7,7 +7,7 @@ import threading
 import hashlib
 import math
 from pathlib import Path
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
@@ -497,6 +497,38 @@ class OverlayStore(MemoryStore):
 	def written(self) -> dict[str, bytes]:
 		"""Every key written here."""
 		return {key: value.to_bytes() for key, value in self._store_dict.items()}
+
+	def spill(self, path: Path) -> "Spilled":
+		"""Every key written here, moved into the file ``path`` one value at a time.
+		A worker hands the parent this, not :meth:`written`: a whole recording's bytes
+		pickled through a pipe took ~3x its size in the worker, and a worker killed
+		mid-send left the parent waiting forever on the rest of the message."""
+		index: dict[str, tuple[int, int]] = {}
+		with open(path, "wb") as f:
+			for key in list(self._store_dict):
+				value = self._store_dict.pop(key).to_bytes()
+				index[key] = (f.tell(), len(value))
+				f.write(value)
+		return Spilled(path, index)
+
+
+class Spilled(Mapping[str, bytes]):
+	"""A worker's writes in a file (:meth:`OverlayStore.spill`), read one value at a time."""
+
+	def __init__(self, path: Path, index: dict[str, tuple[int, int]]) -> None:
+		self.path, self._index = path, index
+
+	def __getitem__(self, key: str) -> bytes:
+		offset, length = self._index[key]
+		with open(self.path, "rb") as f:
+			f.seek(offset)
+			return f.read(length)
+
+	def __iter__(self) -> Iterator[str]:
+		return iter(self._index)
+
+	def __len__(self) -> int:
+		return len(self._index)
 
 
 def prefetch(items: Iterable[Any], depth: int = 8) -> Iterator[Any]:

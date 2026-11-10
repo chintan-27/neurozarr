@@ -55,6 +55,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Parallel ingest of a large recording hung forever: a worker sent its whole encoded
+  unit back through a pipe (~3x its size in memory), and when it was killed mid-send the
+  parent waited on the rest of the message. Workers now spill to a temporary file and the
+  parent replays it in batches; a worker that dies raises `BrokenProcessPool`.
 - NWB time series are read on demand from the file, as EDF and FIF already were: a raw
   Neuropixels series used to be loaded whole as float64, ~4x its file size (an 8.4 GB
   file needed over 100 GB of memory).

@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import shutil
+import tempfile
 import multiprocessing
 import warnings
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
@@ -62,11 +63,12 @@ def _subject_of(item: Any) -> str | None:
 	return item.entities.sub
 
 
-def _ingest_unit(job: tuple[Any, ...]) -> tuple[str, dict[str, bytes], set[str], dict[str, dict[str, Any]]]:
+def _ingest_unit(job: tuple[Any, ...]) -> tuple[str, util.Spilled, set[str], dict[str, dict[str, Any]]]:
 	"""Runs in a worker process: an ordinary Writer, but over an OverlayStore on the
 	subject's staged session -- so it sees the store as a serial ingest would and
-	writes nothing to it -- and hands the parent what it wrote, for Writer.replay."""
-	sub, base, reader, plan, codec, policy, log_level = job
+	writes nothing to it -- and hands the parent what it wrote, in a spill file under
+	``spill_dir``, for Writer.replay."""
+	sub, base, reader, plan, codec, policy, log_level, spill_dir = job
 	if log_level < logging.WARNING:  # spawn starts with no logging setup; mirror the parent's
 		set_verbosity(log_level)
 	overlay = util.OverlayStore(pickle.loads(base).store)
@@ -83,7 +85,18 @@ def _ingest_unit(job: tuple[Any, ...]) -> tuple[str, dict[str, bytes], set[str],
 		else:
 			writer.dispatch(item, policy)
 	writer._flush()
-	return sub, overlay.written(), overlay.deleted, writer.captured
+	# ponytail: a unit's encoded bytes sit in this worker's memory until spilled; spill in
+	# OverlayStore.set if one unit ever outgrows a worker's RAM
+	spilled = overlay.spill(Path(tempfile.mkstemp(dir=spill_dir, suffix=".spill")[1]))
+	return sub, spilled, overlay.deleted, writer.captured
+
+
+@contextmanager
+def _removed(path: str) -> Iterator[None]:
+	try:
+		yield
+	finally:
+		shutil.rmtree(path, ignore_errors=True)
 
 
 def _batches(units: list[tuple[Any, int]], count: int) -> list[tuple[list[Any], int]]:
@@ -676,11 +689,12 @@ class Repo:
 			# later jobs still wait to be sent
 			bases = {sub: pickle.dumps(self._writer_for(sub).session) for sub, _, _ in work}
 			work.sort(key=lambda job: -job[2])  # biggest first, so none is left for last
-			jobs = [(sub, bases[sub], part, self._plan, self._codec, policy, logger.getEffectiveLevel())
+			spill_dir = tempfile.mkdtemp(prefix="neurozarr-ingest-")
+			jobs = [(sub, bases[sub], part, self._plan, self._codec, policy, logger.getEffectiveLevel(), spill_dir)
 					for sub, part, _ in work]
 			# spawn, not fork: forking with icechunk's runtime already open deadlocks the children
 			context = multiprocessing.get_context("spawn")
-			with ProcessPoolExecutor(max_workers=count, mp_context=context) as pool:
+			with _removed(spill_dir), ProcessPoolExecutor(max_workers=count, mp_context=context) as pool:
 				futures = [pool.submit(_ingest_unit, job) for job in jobs]
 				del jobs
 				done = as_completed(futures)
@@ -688,6 +702,7 @@ class Repo:
 					sub, written, deleted, captured = future.result()
 					writer = self._writers[sub]
 					writer.replay(written, deleted)
+					written.path.unlink()
 					writer.captured.update(captured)
 					futures.remove(future)  # its bytes are in the store now
 		except Exception:

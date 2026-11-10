@@ -1,6 +1,6 @@
 import itertools
 import json
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -703,7 +703,7 @@ class Writer:
 		else:
 			raise TypeError(f"unknown item type {type(item)!r}")
 
-	def replay(self, writes: dict[str, bytes], deleted: set[str]) -> None:
+	def replay(self, writes: Mapping[str, bytes], deleted: set[str]) -> None:
 		"""Apply what a parallel-ingest worker's Writer wrote into a
 		:class:`~neurozarr.util.OverlayStore` over this writer's session.
 
@@ -713,11 +713,13 @@ class Writer:
 		"""
 		self._flush()
 		prototype = default_buffer_prototype()
-		items = []
 		# node documents first, parents before children, then chunks: icechunk takes a
 		# chunk only for an array it already has (a key the worker rewrote moved to the
 		# end of its dict, so write order alone is no guarantee)
-		for key in sorted(writes, key=lambda k: (not k.endswith("zarr.json"), k.count("/"))):
+		keys = sorted(writes, key=lambda k: (not k.endswith("zarr.json"), k.count("/")))
+		documents = [key for key in keys if key.endswith("zarr.json")]
+
+		def item(key: str) -> tuple[str, Any]:  # read here, a batch at a time: writes may be a file
 			value = writes[key]
 			if key.endswith("zarr.json"):
 				document = json.loads(value)
@@ -727,17 +729,16 @@ class Writer:
 					if earlier and attrs != document.get("attributes", {}):
 						value = json.dumps({**document, "attributes": attrs}).encode()
 					self._replayed[key] = attrs
-			items.append((key, prototype.buffer.from_bytes(value)))
+			return key, prototype.buffer.from_bytes(value)
 
 		async def apply() -> None:
 			store = self._root.store
 			for key in deleted:  # a replaced item's old chunks, before its new ones land
 				await store.delete(key)
-			documents = [item for item in items if item[0].endswith("zarr.json")]
 			# two calls: within one, icechunk may land a chunk before its array's document
-			for part in (documents, items[len(documents):]):
+			for part in (documents, keys[len(documents):]):
 				for start in range(0, len(part), 512):
-					await util.set_many(store, part[start:start + 512])
+					await util.set_many(store, [item(key) for key in part[start:start + 512]])
 
 		self._root._sync(apply())
 		self._reset_paths()
