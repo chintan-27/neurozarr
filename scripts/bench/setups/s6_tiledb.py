@@ -146,11 +146,18 @@ def _write(source: Path, store: Path, config: dict[str, Any], part: dict[str, An
 			tiledb.Array.create(uri, schema)
 			with tiledb.open(uri, "w") as arr:
 				slab = slab_samples(n_ch, tile)
-				for start in range(0, n, slab):  # slab by slab: never the whole recording in memory
+				step = slab_samples(n_ch, 1)
+				for start in range(0, n, slab):  # one write per whole tile: TileDB pads a partial one
 					stop = min(n, start + slab)
-					physical = raw.get_data(start=start, stop=stop)
-					arr[:, start:stop] = physical.astype(np.float32) if calibration is None else \
-						encode_int16(physical, *calibration)
+					# a default tile is the whole recording: fill it in the stored dtype, ~SLAB_BYTES
+					# of float64 at a time, not as one float64 read (2x the buffer, and a cast copy)
+					buf = np.empty((n_ch, stop - start), dtype=np.float32 if calibration is None else np.int16)
+					for a in range(start, stop, step):
+						b = min(stop, a + step)
+						physical = raw.get_data(start=a, stop=b)
+						buf[:, a - start:b - start] = physical if calibration is None else \
+							encode_int16(physical, *calibration)
+					arr[:, start:stop] = buf
 				arr.meta["sfreq"] = float(raw.info["sfreq"])
 				arr.meta["ch_names"] = json.dumps(list(raw.ch_names))
 				arr.meta["meta"] = json.dumps(clean_json(item.meta))
