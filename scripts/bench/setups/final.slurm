@@ -35,19 +35,22 @@ SETUP=${SETUPS[$((SLURM_ARRAY_TASK_ID % 7))]}
 MODE=$([ "$SLURM_ARRAY_TASK_ID" -lt 7 ] && echo defaults || echo tuned)
 CONFIG=$([ "$MODE" = tuned ] && echo "--config tuned" || echo "")
 # the crash test copies the store per kill point: on the smaller datasets only
-SMALL=rns,mixed,chbmit,dandi000397
-LARGE=pediatric_ieeg,hbn_eeg,ds000117
+SMALL=${SMALL-rns,mixed,chbmit,dandi000397}  # overridable for a rerun; empty skips the group
+LARGE=${LARGE-pediatric_ieeg,hbn_eeg,ds000117}
 
 TAG="${SETUP}_${MODE}_${SLURM_ARRAY_JOB_ID}"
 export XDG_STATE_HOME="$REPO/$OUT/state_$TAG"
 WORK="${TMPDIR:-/tmp}/nz-final-$TAG"
 echo "=== $(date -Is) $SETUP $MODE node=$(hostname) cpu=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2) ==="
 echo "work: $WORK ($(df -h "${TMPDIR:-/tmp}" | tail -1 | awk '{print $4, "free of", $2}'))"
+# every 5 min: this job's memory and process count, to tell a stall from slow work
+(while sleep 300; do echo "MEM $(date +%T) $(ps -u "$USER" -o rss= | awk '{s+=$1} END {printf "%.1f GB", s/1048576}') $(ps -u "$USER" --no-headers | wc -l) procs"; done) &
 rc=0
-$PY scripts/bench/setups/run.py --setups "$SETUP" $CONFIG --sample "$DATA" --inputs "$SMALL" \
+[ -z "$SMALL" ] || $PY scripts/bench/setups/run.py --setups "$SETUP" $CONFIG --sample "$DATA" --inputs "$SMALL" \
 	--work "$WORK" --out "$OUT/final_$TAG.jsonl" --reps 3 || rc=$?
-$PY scripts/bench/setups/run.py --setups "$SETUP" $CONFIG --sample "$DATA" --inputs "$LARGE" --no-crash \
+[ -z "$LARGE" ] || $PY scripts/bench/setups/run.py --setups "$SETUP" $CONFIG --sample "$DATA" --inputs "$LARGE" --no-crash \
 	--work "$WORK" --out "$OUT/final_$TAG.jsonl" --reps 3 || rc=$?
+kill %1 2>/dev/null
 chmod -R u+w "$WORK" 2>/dev/null; rm -rf "$WORK"  # git-annex makes its objects read-only
 echo "=== $(date -Is) exit $rc ==="
 exit $rc
