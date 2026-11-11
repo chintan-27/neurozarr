@@ -568,10 +568,14 @@ class _NwbRaw(mne.io.BaseRaw):
 		with h5py.File(self.filenames[fi], "r") as f:
 			stored = f[extra["dataset"]]
 			step = max(1, (1 << 22) // max(1, int(np.prod(stored.shape[1:]))))  # ~32 MB of float64 per block
-			for a in range(start, stop, step):  # block by block: a full read holds only `data` itself
-				b = min(stop, a + step)
+			rows = stored.chunks[0] if stored.chunks else 1
+			step = max(1, step // rows) * rows  # whole stored chunks: each decompressed once, not per block
+			a = start
+			while a < stop:  # block by block: a full read holds only `data` itself
+				b = min(stop, (a // step + 1) * step)
 				one = _nwb_physical(stored[a:b], extra["scale"]).T[idx]
 				data[:, a - start:b - start] = mult @ one if mult is not None else one * cals  # cals are 1 here
+				a = b
 
 
 def _unique_label(label: str, used: set[str]) -> str:
