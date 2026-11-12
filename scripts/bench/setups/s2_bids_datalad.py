@@ -33,7 +33,7 @@ OPTIONS: set[str] = set()  # nothing to tune: the data is the source files thems
 DEFAULTS: dict[str, Any] = {}
 VERSIONING = "DataLad (git + git-annex)"
 
-_opened: dict[Path, dict[str, Any]] = {}  # per dataset folder: recording id -> mne Raw
+_opened: dict[Path, dict[str, Rec]] = {}  # per dataset folder: recording id -> its shape
 
 
 def convert(source: Path, store: Path, config: dict[str, Any] | None = None) -> None:
@@ -49,16 +49,23 @@ def _data(store: Path) -> Path:
 	return next(p for p in Path(store).iterdir() if p.is_dir() and not p.name.startswith("."))
 
 
-def _raws(folder: Path) -> dict[str, Any]:
-	"""Every recording in a store, opened lazily by mne (once per process)."""
+def _recs(folder: Path) -> dict[str, Rec]:
+	"""Every recording in a store, listed once per process. Only shapes are kept: an EEGLAB
+	.set holding its own data keeps all of it in memory while its Raw is open."""
 	from neurozarr.items import Recording
 	folder = Path(folder).resolve()
 	if folder not in _opened:
-		_opened[folder] = {rec_id(i): i.raw for i in source_items(_data(folder)) if isinstance(i, Recording)}
+		_opened[folder] = {rec_id(i): Rec(rec_id(i), i.raw.info["nchan"], i.raw.n_times, float(i.raw.info["sfreq"]))
+						   for i in source_items(_data(folder)) if isinstance(i, Recording)}
 	return _opened[folder]
 
 
-_direct: dict[tuple[Path, str], Any] = {}  # (store, rec id) -> its mne Raw
+def _scan(store: Path, rid: str) -> Any:
+	from neurozarr.items import Recording
+	return next(i.raw for i in source_items(_data(store)) if isinstance(i, Recording) and rec_id(i) == rid)
+
+
+_direct: dict[tuple[Path, str], Any] = {}  # (store, rec id) -> its mne Raw: the last one opened only
 
 
 def _raw(store: Path, rid: str) -> Any:
@@ -76,7 +83,8 @@ def _raw(store: Path, rid: str) -> Any:
 		taken = set().union(*(companions(f) for f in found if f.is_file()))
 		kinds = {f: folder_kind(f) if f.is_dir() else signal_kind(f) for f in found if f not in taken}
 		entry = [f for f, kind in kinds.items() if kind is not None and kind.startswith("mne") or kind in ("bti", "nirx")]
-		_direct[key] = open_raw(entry[0], kinds[entry[0]]) if len(entry) == 1 else _raws(store)[rid]
+		_direct.clear()  # a user reading recording after recording keeps one open, not all of them
+		_direct[key] = open_raw(entry[0], kinds[entry[0]]) if len(entry) == 1 else _scan(store, rid)
 	return _direct[key]
 
 
@@ -87,7 +95,7 @@ def _changed(store: Path) -> None:
 
 
 def recordings(store: Path) -> list[Rec]:
-	return [Rec(rid, raw.info["nchan"], raw.n_times, float(raw.info["sfreq"])) for rid, raw in _raws(store).items()]
+	return list(_recs(store).values())
 
 
 def read(store: Path, rec_id: str, start: int | None = None, stop: int | None = None,
@@ -97,7 +105,7 @@ def read(store: Path, rec_id: str, start: int | None = None, stop: int | None = 
 
 def search(store: Path, **entities: str) -> list[str]:
 	# BIDS is searched by file name (what pybids does); ids come from the same names
-	return sorted(rid for rid in _raws(store) if matches(rid, **entities))
+	return sorted(rid for rid in _recs(store) if matches(rid, **entities))
 
 
 def _file(store: Path, rid: str) -> Path:
