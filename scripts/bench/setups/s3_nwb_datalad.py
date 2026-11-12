@@ -223,7 +223,7 @@ def _series(folder: Path) -> dict[str, tuple[Path, str, Any]]:
 	return _opened[folder]
 
 
-_direct: dict[Path, Any] = {}  # session file -> its open NWB file
+_direct: dict[Path, Any] = {}  # session file -> its open NWB file: the last one read only
 
 
 def _series_of(folder: Path, rid: str) -> Any:
@@ -238,6 +238,8 @@ def _series_of(folder: Path, rid: str) -> Any:
 			import hdf5plugin  # type: ignore[import-untyped]  # noqa: F401  (registers the filters)
 		cache = int(load_config(folder).get("chunk_cache_mb", 1)) << 20
 		io = NWBHDF5IO(file=h5py.File(path, "r", rdcc_nbytes=cache), mode="r")
+		while _direct:  # one file open, as a user reading recording after recording: each keeps a full chunk cache
+			_direct.popitem()[1][0].close()
 		_direct[path] = (io, io.read())
 	return _direct[path][1].acquisition[_series_name(rid)]
 

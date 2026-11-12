@@ -181,7 +181,7 @@ def _plugins(folder: Path) -> None:
 		import hdf5plugin  # noqa: F401  (registers the filters on import)
 
 
-_files: dict[Path, Any] = {}  # open files, by path: a session keeps them open
+_files: dict[Path, Any] = {}  # open files, by path: the last one read only
 
 
 def _dataset(folder: Path, rid: str) -> Any:
@@ -192,6 +192,8 @@ def _dataset(folder: Path, rid: str) -> Any:
 	path = folder / name
 	if path not in _files:
 		_plugins(folder)
+		while _files:  # one file open, as a user reading recording after recording: each keeps a full chunk cache
+			_files.popitem()[1].close()
 		_files[path] = h5py.File(path, "r", rdcc_nbytes=int(load_config(folder).get("chunk_cache_mb", 1)) << 20)
 	return _files[path]["data" if inside == "/" else f"{inside}/data"]
 
