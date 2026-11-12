@@ -50,7 +50,7 @@ import time
 import traceback
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 import numpy as np
 
@@ -103,11 +103,12 @@ def _evict(*paths: Path) -> None:
 					pass
 
 
-def _source_raws(source: Path) -> dict[str, Any]:
-	"""Each source recording as mne reads it, by recording id -- the reference."""
+def _source_raws(source: Path) -> Iterator[tuple[str, Any]]:
+	"""Each source recording as mne reads it, with its recording id -- the reference. One at
+	a time: an EEGLAB .set holding its own data keeps all of it in memory once opened."""
 	from common import rec_id, source_items
 	from neurozarr.items import Recording
-	return {rec_id(i): i.raw for i in source_items(source) if isinstance(i, Recording)}
+	return ((rec_id(i), i.raw) for i in source_items(source) if isinstance(i, Recording))
 
 
 WINDOW = 1 << 25  # values per compared window (256 MB as float64): a Neuropixels series is tens of GB
@@ -151,11 +152,11 @@ def step_convert(setup: str, source: str, store: str, config: dict[str, Any] | N
 
 def step_fidelity(setup: str, source: str, store: str) -> dict[str, Any]:
 	mod = _setup(setup)
-	want = _source_raws(Path(source))
 	shapes = {r.id: (r.n_channels, r.n_samples) for r in mod.recordings(Path(store))}
 	have = set(shapes)
-	worst, bad = 0.0, []
-	for rid, raw in want.items():
+	worst, bad, want = 0.0, [], set()
+	for rid, raw in _source_raws(Path(source)):
+		want.add(rid)
 		if rid not in have:
 			continue
 		err = float("inf") if shapes[rid] != (raw.info["nchan"], raw.n_times) else \
@@ -164,12 +165,12 @@ def step_fidelity(setup: str, source: str, store: str) -> dict[str, Any]:
 		if err > RTOL:
 			bad.append(f"{rid}: {err:.1e}")
 	return {"recordings": len(want), "missing": sorted(set(want) - have), "extra": sorted(have - set(want)),
-			"max_rel_err": worst, "over_tolerance": bad, "ok": not bad and have >= set(want)}
+			"max_rel_err": worst, "over_tolerance": bad, "ok": not bad and have >= want}
 
 
 def step_read(setup: str, source: str, store: str, rid: str, op: str, cache: str) -> dict[str, Any]:
 	mod = _setup(setup)
-	raw = _source_raws(Path(source))[rid]
+	raw = next(raw for r, raw in _source_raws(Path(source)) if r == rid)
 	n, sfreq = raw.n_times, raw.info["sfreq"]
 	rng = random.Random(f"{SEED}:{rid}")
 	if op == "full":
@@ -213,7 +214,7 @@ def step_read(setup: str, source: str, store: str, rid: str, op: str, cache: str
 def step_search(setup: str, source: str, store: str, entities: dict[str, str]) -> dict[str, Any]:
 	from common import matches
 	mod = _setup(setup)
-	want = sorted(r for r in _source_raws(Path(source)) if matches(r, **entities))
+	want = sorted(r for r, _ in _source_raws(Path(source)) if matches(r, **entities))
 	got, m = _measured(lambda: mod.search(Path(store), **entities))
 	return {**m, "found": len(got), "ok": sorted(got) == want}
 
@@ -308,17 +309,24 @@ def step_crash_check(setup: str, store: str, rid: str, start: int, stop: int, or
 
 # --- parent side -----------------------------------------------------------------------
 
-def _child(fn: Callable[..., Any], *args: Any, timeout: float = 3600) -> Any:
-	with ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn"), initializer=_init_child) as pool:
+def _child(fn: Callable[..., Any], *args: Any, timeout: float | None = 3600) -> Any:
+	pool = ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn"), initializer=_init_child)
+	try:
 		return pool.submit(fn, *args).result(timeout=timeout)
+	except TimeoutError:
+		for proc in list(pool._processes.values()):  # else shutdown() waits for the step to finish anyway
+			proc.kill()
+		raise
+	finally:
+		pool.shutdown(wait=True, cancel_futures=True)
 
 
-def _safe(fn: Callable[..., Any], *args: Any) -> dict[str, Any]:
+def _safe(fn: Callable[..., Any], *args: Any, timeout: float | None = 3600) -> dict[str, Any]:
 	from concurrent.futures.process import BrokenProcessPool
 	sys.path.insert(0, str(HERE))
 	from common import Unsupported
 	try:
-		return _child(fn, *args)
+		return _child(fn, *args, timeout=timeout)
 	except Unsupported as exc:
 		return {"unsupported": str(exc)}
 	except BrokenProcessPool:
@@ -354,12 +362,13 @@ def run(setups: list[str], inputs: list[str], sample: Path, work: Path, out: Pat
 				store = work / setup / name.replace("/", "__")
 				mine = TUNED.get(setup) if config == "tuned" else config
 				base = {"setup": setup, "input": name, "config": mine or "defaults"}
-				converted = _safe(step_convert, setup, str(source), str(store), mine)
+				# conversion and fidelity scale with the dataset: only the job's own time limit bounds them
+				converted = _safe(step_convert, setup, str(source), str(store), mine, timeout=None)
 				emit(**base, step="convert", **converted)
 				if "error" in converted or "unsupported" in converted:
 					_discard(store)
 					continue
-				fidelity = _safe(step_fidelity, setup, str(source), str(store))
+				fidelity = _safe(step_fidelity, setup, str(source), str(store), timeout=None)
 				emit(**base, step="fidelity", **fidelity)
 				recs = _safe(_recordings, setup, str(store))
 				if not isinstance(recs, list) or not recs:

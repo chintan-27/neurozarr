@@ -228,7 +228,8 @@ def _read(uri: str, start: int | None, stop: int | None, channels: list[int] | N
 		scale, offset = np.array(json.loads(arr.meta["data_scale"])), np.array(json.loads(arr.meta["data_offset"]))
 		if channels is not None:
 			scale, offset = scale[channels], offset[channels]
-		values = values * scale[:, None] + offset[:, None]
+		values *= scale[:, None]  # in place: a float64 copy of int16 codes, never TileDB's own buffer
+		values += offset[:, None]
 	return values
 
 

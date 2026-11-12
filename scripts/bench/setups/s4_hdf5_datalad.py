@@ -216,7 +216,9 @@ def _physical(ds: Any, values: np.ndarray, channels: list[int] | None) -> np.nda
 	if "data_scale" not in ds.attrs:
 		return values
 	rows = slice(None) if channels is None else channels
-	return values * np.asarray(ds.attrs["data_scale"])[rows][:, None] + np.asarray(ds.attrs["data_offset"])[rows][:, None]
+	values *= np.asarray(ds.attrs["data_scale"])[rows][:, None]  # in place: int16 codes are always a fresh copy here
+	values += np.asarray(ds.attrs["data_offset"])[rows][:, None]
+	return values
 
 
 def read(store: Path, rec_id: str, start: int | None = None, stop: int | None = None,
