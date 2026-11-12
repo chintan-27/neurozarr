@@ -83,11 +83,16 @@ def _setup(name: str) -> Any:
 
 
 def _measured(fn: Callable[[], Any]) -> tuple[Any, dict[str, Any]]:
-	"""Run fn; wall and CPU seconds, and this process's peak memory so far (MB)."""
-	cpu0, t0 = time.process_time(), time.perf_counter()
+	"""Run fn; wall and CPU seconds, and peak memory so far (MB), counting the worker and
+	helper processes it ran (git-annex, a pool of encoders) -- not just this process. A
+	child's memory is its own peak: the largest process, not their sum."""
+	def cpu() -> float:
+		me, kids = resource.getrusage(resource.RUSAGE_SELF), resource.getrusage(resource.RUSAGE_CHILDREN)
+		return me.ru_utime + me.ru_stime + kids.ru_utime + kids.ru_stime
+	cpu0, t0 = cpu(), time.perf_counter()
 	value = fn()
-	return value, {"seconds": time.perf_counter() - t0, "cpu_seconds": time.process_time() - cpu0,
-				   "peak_mb": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024}
+	peak = max(resource.getrusage(who).ru_maxrss for who in (resource.RUSAGE_SELF, resource.RUSAGE_CHILDREN))
+	return value, {"seconds": time.perf_counter() - t0, "cpu_seconds": cpu() - cpu0, "peak_mb": peak / 1024}
 
 
 def _evict(*paths: Path) -> None:
