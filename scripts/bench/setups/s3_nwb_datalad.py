@@ -46,8 +46,7 @@ DEFAULTS = {"dtype": "int16", "chunk_samples": "auto", "codec": {"name": "gzip",
 			"workers": 1, "chunk_cache_mb": 1}
 _AUTO_CHUNK_BYTES = 10 << 20  # NeuroConv's default chunk target
 
-_opened: dict[Path, dict[str, tuple[Path, str, Any]]] = {}  # folder -> rec id -> (file, series, series obj)
-_ios: dict[Path, list[Any]] = {}  # folder -> its open NWB files, closed before any of them changes
+_opened: dict[Path, dict[str, tuple[Path, str, Rec]]] = {}  # folder -> rec id -> (file, series, shape)
 
 
 def _session_file(rid: str) -> str:
@@ -204,7 +203,7 @@ def _write(source: Path, store: Path, config: dict[str, Any], part: dict[str, An
 			io.write(nwb)
 
 
-def _series(folder: Path) -> dict[str, tuple[Path, str, Any]]:
+def _series(folder: Path) -> dict[str, tuple[Path, str, Rec]]:
 	from pynwb import NWBHDF5IO
 	folder = Path(folder).resolve()
 	if folder not in _opened:
@@ -215,10 +214,12 @@ def _series(folder: Path) -> dict[str, tuple[Path, str, Any]]:
 		cache = int(load_config(folder).get("chunk_cache_mb", 1)) << 20
 		found = {}
 		for path in sorted(folder.glob("*.nwb")):
-			io = NWBHDF5IO(file=h5py.File(path, "r", rdcc_nbytes=cache), mode="r")
-			_ios.setdefault(folder, []).append(io)  # kept open: a session holds its files open
-			for name, series in io.read().acquisition.items():
-				found[json.loads(series.description)["rec_id"]] = (path, name, series)
+			# shapes only, the file closed: a file still open here keeps every series a read
+			# opens it again for, each with its full chunk cache, alive after that read closes it
+			with NWBHDF5IO(file=h5py.File(path, "r", rdcc_nbytes=cache), mode="r") as io:
+				for name, s in io.read().acquisition.items():
+					rid = json.loads(s.description)["rec_id"]
+					found[rid] = (path, name, Rec(rid, s.data.shape[1], s.data.shape[0], float(s.rate)))
 		_opened[folder] = found
 	return _opened[folder]
 
@@ -249,14 +250,12 @@ def _changed(store: Path) -> None:
 	process holds it open for reading."""
 	folder = Path(store).resolve()
 	_opened.pop(folder, None)
-	for io in _ios.pop(folder, []):
-		io.close()
 	for path in [p for p in _direct if folder in p.parents]:
 		_direct.pop(path)[0].close()
 
 
 def recordings(store: Path) -> list[Rec]:
-	return [Rec(rid, s.data.shape[1], s.data.shape[0], float(s.rate)) for rid, (_, _, s) in _series(store).items()]
+	return [rec for _, _, rec in _series(store).values()]
 
 
 def _physical(series: Any, rows: np.ndarray, channels: list[int] | None) -> np.ndarray:
