@@ -71,12 +71,13 @@ class Rec:
 	sfreq: float
 
 
-def reader_for(source: Path) -> Any:
+def reader_for(source: Path, **options: Any) -> Any:
 	"""BidsReader for a BIDS dataset, SmartReader for any other folder -- what a user
-	of neurozarr would pick, and what every setup parses the source with."""
+	of neurozarr would pick, and what every setup parses the source with. ``options``
+	go to the reader (neurozarr's ``optimize`` preset)."""
 	from neurozarr.readers import BidsReader, SmartReader
 	source = Path(source)
-	return BidsReader(source) if (source / "dataset_description.json").exists() else SmartReader([source])
+	return BidsReader(source, **options) if (source / "dataset_description.json").exists() else SmartReader([source], **options)
 
 
 def source_items(source: Path) -> Iterator[Any]:

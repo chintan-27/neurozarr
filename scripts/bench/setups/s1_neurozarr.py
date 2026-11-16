@@ -21,8 +21,10 @@ from common import (Rec, Unsupported, fresh, matches, reader_for, resolve, save_
 
 NAME = "neurozarr"
 VERSIONING = "built in (Icechunk + dataset manifest)"
-OPTIONS = {"dtype", "chunk_samples", "codec", "workers"}
-DEFAULTS = {"dtype": "int16", "chunk_samples": "auto", "codec": "auto", "workers": 1}
+OPTIONS = {"dtype", "chunk_samples", "codec", "workers", "optimize"}
+# optimize: neurozarr's built-in preset ("speed", "balanced", "size"), the compressor and
+# level its per-dataset codec choice ("auto") writes with
+DEFAULTS = {"dtype": "int16", "chunk_samples": "auto", "codec": "auto", "workers": 1, "optimize": "balanced"}
 
 # Open repos, as a user's session holds them: a read-only one for reads, and a writable
 # one kept between correct()/edit_metadata() and commit(), where staged changes live.
@@ -73,7 +75,7 @@ def convert(source: Path, store: Path, config: dict[str, Any] | None = None) -> 
 	from neurozarr import Repo
 	config = resolve(config, DEFAULTS, OPTIONS)
 	repo = Repo.init(fresh(store), codec=codec_config(config))
-	repo.add(reader_for(source), workers=config["workers"])
+	repo.add(reader_for(source, optimize=config["optimize"]), workers=config["workers"])
 	repo.commit("convert")
 	save_config(store, config)
 

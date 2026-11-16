@@ -79,7 +79,9 @@ def _init_child() -> None:
 
 
 def _setup(name: str) -> Any:
-	return importlib.import_module(name)
+	"""A setup's module; ``s1_neurozarr@speed`` names a variant of s1 with its own entry
+	in tuned.json (neurozarr's built-in presets)."""
+	return importlib.import_module(name.split("@")[0])
 
 
 def _measured(fn: Callable[[], Any]) -> tuple[Any, dict[str, Any]]:

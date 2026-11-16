@@ -44,7 +44,7 @@ def convert(source: Path, store: Path, config: dict[str, Any] | None = None) -> 
 	config = resolve(config, DEFAULTS, OPTIONS)
 	store = fresh(store)
 	# the codec plan neurozarr would pick, probed once for the whole conversion as it does
-	plan = reader_for(source).codec_plan(codec_config(config)) if config["codec"] == "auto" else None
+	plan = reader_for(source, optimize=config["optimize"]).codec_plan(codec_config(config)) if config["codec"] == "auto" else None
 	in_parts(source, store, config, _write, unit="recording", shared=plan)
 	save_config(store, config)
 	datalad_init(store)

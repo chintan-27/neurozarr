@@ -1,8 +1,10 @@
 {
-	"_source": "tune.py decide on sweeps 49532914-17 (2026-11-05); s5 takes s1's; s2 and s7 have nothing to tune",
-	"s1_neurozarr": {"dtype": "int16", "chunk_samples": 16384, "codec": {"name": "blosc-zstd", "level": 5, "shuffle": "bit"}, "workers": 8},
+	"_source": "tune.py decide on sweeps 49532914-17 (2026-11-05); s5 takes s1's; s2 and s7 have nothing to tune. 2026-11-16: s1/s5 keep the sweep's chunk and dtype but choose their codec per dataset ('auto', neurozarr's default behaviour); s1@speed and s1@size are neurozarr's built-in presets",
+	"s1_neurozarr": {"dtype": "int16", "chunk_samples": 16384, "codec": "auto", "optimize": "balanced", "workers": 8},
+	"s1_neurozarr@speed": {"dtype": "int16", "chunk_samples": 16384, "codec": "auto", "optimize": "speed", "workers": 8},
+	"s1_neurozarr@size": {"dtype": "int16", "chunk_samples": 16384, "codec": "auto", "optimize": "size", "workers": 8},
 	"s3_nwb_datalad": {"dtype": "int16", "chunk_samples": 16384, "codec": {"name": "blosc-zstd", "level": 5, "shuffle": "bit"}, "workers": 8, "chunk_cache_mb": 64},
 	"s4_hdf5_datalad": {"dtype": "int16", "chunk_samples": 4096, "codec": {"name": "blosc-zstd", "level": 5, "shuffle": "bit"}, "workers": 8, "chunk_cache_mb": 64},
-	"s5_zarr_datalad": {"dtype": "int16", "chunk_samples": 16384, "codec": {"name": "blosc-zstd", "level": 5, "shuffle": "bit"}, "workers": 8},
+	"s5_zarr_datalad": {"dtype": "int16", "chunk_samples": 16384, "codec": "auto", "optimize": "balanced", "workers": 8},
 	"s6_tiledb": {"dtype": "int16", "chunk_samples": 16384, "codec": {"name": "zstd", "level": 3, "shuffle": "bit"}, "workers": 8}
 }
