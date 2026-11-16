@@ -157,3 +157,31 @@ def test_a_fif_without_a_recording_is_kept_as_a_file_not_an_error(tmp_path):
 	assert isinstance(_one(path, "meg"), ExternalFile)
 	[embedded] = decode_file(path, ENT, "meg", {}, UnclaimedPolicy.EMBED)
 	assert isinstance(embedded, Array) and embedded.data.tobytes() == path.read_bytes()
+
+
+def test_nwb_int16_series_keep_their_codes_and_channel_gains(tmp_path, store):
+	pynwb = pytest.importorskip("pynwb")
+	from datetime import datetime, timezone
+
+	from neurozarr import Repo
+	from pynwb.ecephys import ElectricalSeries
+	nwb = pynwb.NWBFile(session_description="t", identifier="x", session_start_time=datetime.now(timezone.utc))
+	device = nwb.create_device("probe")
+	group = nwb.create_electrode_group("shank", description="d", location="l", device=device)
+	for _ in range(3):
+		nwb.add_electrode(group=group, location="l")
+	codes = np.random.default_rng(0).integers(-3000, 3000, (500, 3)).astype(np.int16)
+	nwb.add_acquisition(ElectricalSeries(
+		name="raw", data=codes, rate=1000.0, conversion=1e-6, offset=0.5e-6, channel_conversion=[1.0, 2.0, 0.5],
+		electrodes=nwb.create_electrode_table_region([0, 1, 2], "all")))
+	with pynwb.NWBHDF5IO(str(tmp_path / "s.nwb"), "w") as io:
+		io.write(nwb)
+	want = codes.T * 1e-6 * np.array([1.0, 2.0, 0.5])[:, None] + 0.5e-6
+	rec = next(i for i in decode_file(tmp_path / "s.nwb", ENT, "s", {}) if isinstance(i, Recording))
+	assert np.allclose(rec.raw.get_data(), want, rtol=0, atol=1e-15)  # channel_conversion applied
+	repo = Repo.init(store)
+	repo.create_subject("sub-1").add_visit("ses-1").add_recording(rec.raw, task="A")
+	repo.commit("first")
+	view = Repo.open(store).subject("sub-1").visit("ses-1").recording(task="A")
+	assert view.array.dtype == np.int16 and np.array_equal(view.array[:], codes.T)  # the source's own codes
+	assert np.allclose(view.data()[0], want, rtol=0, atol=1e-15)

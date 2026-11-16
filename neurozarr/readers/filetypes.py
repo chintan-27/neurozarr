@@ -508,7 +508,8 @@ def _cells(df: pd.DataFrame) -> pd.DataFrame:
 
 def decode_nwb(path: Path, entities: Entities, name: str, meta: dict[str, Any]) -> Iterator[Any]:
 	"""Every regularly sampled TimeSeries as a Recording (physical units: data x
-	conversion + offset), every table (electrodes, units, trials, sweeps...) as a Table."""
+	conversion x channel_conversion + offset), every table (electrodes, units, trials,
+	sweeps...) as a Table."""
 	try:
 		import pynwb  # type: ignore[import-untyped]
 		from hdmf.common import DynamicTable  # type: ignore[import-untyped]
@@ -529,10 +530,16 @@ def decode_nwb(path: Path, entities: Entities, name: str, meta: dict[str, Any]) 
 					continue  # ponytail: irregular or >2-D series (images) are not stored yet
 				info = mne.create_info([f"ch{i:03d}" for i in range(shape[1] if len(shape) == 2 else 1)],
 									   float(rate), "misc")
-				scale = (float(obj.conversion), float(getattr(obj, "offset", 0.0) or 0.0))
+				# per-channel gain: an ElectricalSeries may scale each channel on top of `conversion`
+				gain = np.full(len(info["ch_names"]), float(obj.conversion))
+				channel_conversion = getattr(obj, "channel_conversion", None)
+				if channel_conversion is not None:
+					gain = gain * np.asarray(channel_conversion[:], dtype=np.float64)
+				scale = (gain, float(getattr(obj, "offset", 0.0) or 0.0))
 				extra = {**entities.extra, "recording": label}
 				dataset = getattr(obj.data, "name", None)
-				raw = (_NwbRaw(path, dataset, shape[0], info, scale) if dataset is not None else
+				raw = (_NwbRaw(path, dataset, shape[0], info, scale, np.dtype(obj.data.dtype))
+					   if dataset is not None else
 					   mne.io.RawArray(_nwb_physical(np.asarray(obj.data[:]), scale).T, info, verbose=False))
 				yield Recording(Entities(entities.sub, entities.ses, entities.datatype, extra), raw,
 								clean_nan({**meta, "_neurozarr_decoder": "pynwb", "nwb_type": type(obj).__name__,
@@ -544,8 +551,8 @@ def decode_nwb(path: Path, entities: Entities, name: str, meta: dict[str, Any]) 
 							{**meta, "_neurozarr_decoder": "pynwb", "nwb_type": type(obj).__name__})
 
 
-def _nwb_physical(stored: np.ndarray, scale: tuple[float, float]) -> np.ndarray:
-	"""Samples x channels in physical units: stored x conversion + offset (float64)."""
+def _nwb_physical(stored: np.ndarray, scale: tuple[Any, float]) -> np.ndarray:
+	"""Samples x channels in physical units: stored x gain (per channel) + offset (float64)."""
 	data = np.asarray(stored, dtype=np.float64)
 	data = data[:, None] if data.ndim == 1 else data
 	data *= scale[0]  # in place: a Neuropixels series is tens of GB as float64
@@ -557,9 +564,20 @@ class _NwbRaw(mne.io.BaseRaw):
 	"""An NWB TimeSeries read on demand from its HDF5 dataset, as mne reads EDF or FIF:
 	a whole series in memory would be ~4x its file size as float64."""
 
-	def __init__(self, path: Path, dataset: str, n_times: int, info: Any, scale: tuple[float, float]) -> None:
+	def __init__(self, path: Path, dataset: str, n_times: int, info: Any, scale: tuple[Any, float],
+				 stored: np.dtype | None = None) -> None:
+		extras: dict[str, Any] = {"dataset": dataset, "scale": scale}
+		if stored == np.dtype("int16") and np.all(np.asarray(scale[0]) != 0):
+			# int16 samples with a gain and offset, as EDF's: the writer keeps them as int16
+			# codes (physical = code x gain + offset), exactly. Measured on DANDI 000397
+			# (384-channel int16 Neuropixels): stored as float32 instead, the tuned store was
+			# 89.6 GB against ~20 GB as int16 codes and a 24 GB gzip source.
+			n = len(info["ch_names"])
+			# as the writer reads them: scale = cal x units, offset = offsets x units
+			extras.update(cal=np.broadcast_to(np.asarray(scale[0], dtype=np.float64), (n,)).copy(),
+						  units=np.ones(n), offsets=np.full(n, float(scale[1])), dtype_byte=2)
 		super().__init__(info, preload=False, filenames=[str(path)], last_samps=[n_times - 1], orig_format="double",
-						 raw_extras=[{"dataset": dataset, "scale": scale}], verbose=False)
+						 raw_extras=[extras], verbose=False)
 
 	def _read_segment_file(self, data: np.ndarray, idx: Any, fi: int, start: int, stop: int, cals: Any,
 						   mult: Any) -> None:
