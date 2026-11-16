@@ -61,6 +61,7 @@ SETUPS = ["s1_neurozarr", "s2_bids_datalad", "s3_nwb_datalad", "s4_hdf5_datalad"
 TUNED: dict[str, dict[str, Any]] = {k: v for k, v in json.loads((HERE / "tuned.json").read_text()).items() if k[0] != "_"}
 RTOL = 1e-6  # relative to each recording's peak: float32 storage; exact formats score ~0
 SEED = 0
+STEPS = ("fidelity", "read", "search", "version", "crash")  # after convert, which always runs
 CRASH_DELAYS = (0.0, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2)  # seconds after the commit starts
 
 
@@ -343,7 +344,8 @@ def _safe(fn: Callable[..., Any], *args: Any, timeout: float | None = 3600) -> d
 
 
 def run(setups: list[str], inputs: list[str], sample: Path, work: Path, out: Path, reps: int,
-		config: dict[str, Any] | str | None = None, crash: bool = True) -> None:
+		config: dict[str, Any] | str | None = None, crash: bool = True,
+		steps: frozenset[str] = frozenset(STEPS)) -> None:
 	with out.open("a") as sink:
 		def emit(**record: Any) -> None:
 			sink.write(json.dumps(record, default=str) + "\n")
@@ -375,27 +377,33 @@ def run(setups: list[str], inputs: list[str], sample: Path, work: Path, out: Pat
 				if "error" in converted or "unsupported" in converted:
 					_discard(store)
 					continue
-				fidelity = _safe(step_fidelity, setup, str(source), str(store), timeout=None)
-				emit(**base, step="fidelity", **fidelity)
+				if "fidelity" in steps:
+					fidelity = _safe(step_fidelity, setup, str(source), str(store), timeout=None)
+					emit(**base, step="fidelity", **fidelity)
 				recs = _safe(_recordings, setup, str(store))
 				if not isinstance(recs, list) or not recs:
 					_discard(store)
 					continue
 				targets = _targets(recs)
-				for rid, n_samples in targets:
+				for rid, n_samples in (targets if "read" in steps else []):
 					for op in ("full", "window", "channel", "scan"):
 						for cache in ("cold", "warm"):
 							for rep in range(reps):
 								emit(**base, step="read", op=op, rec=rid, cache=cache, rep=rep,
 									 **_safe(step_read, setup, str(source), str(store), rid, op, cache))
-				task = next((v for k, v in _entities(targets[0][0]).items() if k == "task"), None)
-				if task:
-					emit(**base, step="search", op=f"task={task}",
-						 **_safe(step_search, setup, str(source), str(store), {"task": task}))
-				versioned = _safe(step_version, setup, str(store), targets[0][0])
-				for result in versioned if isinstance(versioned, list) else [versioned]:
-					emit(**base, step="version", rec=targets[0][0], **result)
-				if crash:
+				if "search" in steps:
+					# by subject (every dataset has one), and by task where the recording names one
+					entities = _entities(targets[0][0])
+					queries = [{"sub": entities["sub"]}] + ([{"task": entities["task"]}] if "task" in entities else [])
+					for query in queries:
+						for rep in range(reps):
+							emit(**base, step="search", op=" ".join(f"{k}={v}" for k, v in query.items()), rep=rep,
+								 **_safe(step_search, setup, str(source), str(store), query))
+				if "version" in steps:
+					versioned = _safe(step_version, setup, str(store), targets[0][0])
+					for result in versioned if isinstance(versioned, list) else [versioned]:
+						emit(**base, step="version", rec=targets[0][0], **result)
+				if crash and "crash" in steps:
 					_crash(setup, store, targets[0][0], base, emit)
 				_discard(store)
 
@@ -537,7 +545,9 @@ if __name__ == "__main__":
 					help="skip the crash test (it copies the store: run it on small inputs only)")
 	ap.add_argument("--config", type=lambda v: v if v == "tuned" else json.loads(v),
 					help="JSON settings for every setup, or 'tuned' (default: each one's DEFAULTS)")
+	ap.add_argument("--steps", default=",".join(STEPS),
+					help="steps after convert, comma-separated (default: all): " + ",".join(STEPS))
 	a = ap.parse_args()
 	a.work.mkdir(parents=True, exist_ok=True)
 	run(a.setups.split(","), a.inputs.split(",") if a.inputs else _default_inputs(a.sample, a.tier),
-		a.sample, a.work, a.out, a.reps, a.config, crash=not a.no_crash)
+		a.sample, a.work, a.out, a.reps, a.config, crash=not a.no_crash, steps=frozenset(a.steps.split(",")))
