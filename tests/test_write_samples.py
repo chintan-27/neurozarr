@@ -75,3 +75,27 @@ def test_a_read_only_view_cannot_write(store, raw):
 	_store(store, raw)
 	with pytest.raises(PermissionError):  # as set_attrs() there
 		_rec(Repo.open(store)).write(np.zeros((2, 1)))
+
+
+@pytest.mark.parametrize("blosc", [False, True])  # True: chunks encoded by neurozarr itself, block by block
+def test_wide_recordings_are_chunked_in_channel_blocks(store, blosc):
+	import mne
+	from zarr.codecs import BloscCodec
+
+	from neurozarr import CodecConfig
+	values = np.random.default_rng(0).standard_normal((150, 1200)) * 1e-5
+	raw = mne.io.RawArray(values, mne.create_info(150, 1000.0, "eeg"), verbose=False)
+	compressors = [BloscCodec(cname="zstd", clevel=5, shuffle="bitshuffle")] if blosc else None
+	repo = Repo.init(store, codec=CodecConfig(max_chunk_samples=500, compressors=compressors))
+	repo.create_subject("sub-1").add_visit("ses-1").add_recording(raw, task="A")
+	repo.commit("first")
+	repo = Repo.open(store, mode="a")
+	rec = _rec(repo)
+	assert rec.array.chunks == (64, 500)
+	got, _ = rec.data()
+	assert np.allclose(got, values.astype(np.float32), rtol=0, atol=1e-12)
+	one, _ = rec.data(picks=[100])
+	assert np.array_equal(one[0], got[100])
+	rec.write(np.full((1, 3), 1e-5), start=600, picks=[100])  # channel 100: block 1; sample 600: chunk 1
+	changed = repo._writers["sub-1"].session.status().updated_chunks
+	assert {tuple(c) for chunks in changed.values() for c in chunks} == {(1, 1)}

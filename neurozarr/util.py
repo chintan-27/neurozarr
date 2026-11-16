@@ -271,14 +271,21 @@ async def new_array_async(group: AsyncGroup, name: str, metadata: ArrayV3Metadat
 	return AsyncArray(metadata, path)
 
 
-async def write_block_async(array: AsyncArray[Any], start: int, block: np.ndarray, encoder: Any) -> None:
-	"""Write ``block`` at ``start`` along the last axis, one whole chunk (the last may be
-	short); every other axis spans one chunk. Same stored bytes as array[...] = block:
-	padded to the chunk shape with the fill value, and skipped if all fill value."""
+async def write_block_async(array: AsyncArray[Any], start: int, block: np.ndarray, encoder: Any,
+							row: int = 0) -> None:
+	"""Write ``block`` at ``start`` along the last axis, one whole chunk along it (the last
+	may be short). A first axis wider than its chunk (a wide recording's channel blocks) is
+	written as one chunk per block; any other axis spans one chunk. Same stored bytes as
+	array[...] = block: padded to the chunk shape with the fill value, and skipped if all
+	fill value."""
 	chunks = array.metadata.chunks
 	if encoder is None:
 		selection = (slice(None),) * (block.ndim - 1) + (slice(start, start + block.shape[-1]),)
 		await array.setitem(selection, block)
+		return
+	if block.ndim > 1 and block.shape[0] > chunks[0]:
+		await asyncio.gather(*(write_block_async(array, start, block[i:i + chunks[0]], encoder, row=i // chunks[0])
+							   for i in range(0, block.shape[0], chunks[0])))
 		return
 	fill = array.metadata.fill_value
 	if np.all(block == fill):
@@ -287,7 +294,7 @@ async def write_block_async(array: AsyncArray[Any], start: int, block: np.ndarra
 		padded = np.full(chunks, fill, dtype=block.dtype)
 		padded[tuple(slice(0, n) for n in block.shape)] = block
 		block = padded
-	key = array.metadata.encode_chunk_key((0,) * (block.ndim - 1) + (start // chunks[-1],))
+	key = array.metadata.encode_chunk_key(((row,) + (0,) * (block.ndim - 2) if block.ndim > 1 else ()) + (start // chunks[-1],))
 	blosc, unit = encoder
 	raw = np.ascontiguousarray(block, dtype=block.dtype.newbyteorder("<")).reshape(-1).view(np.uint8)
 	# off the event loop: numcodecs' Blosc uses its own threads only from the main thread,

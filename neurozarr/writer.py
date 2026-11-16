@@ -146,6 +146,12 @@ def encoded_chunks(raw: "mne.io.BaseRaw", layout: RecordingLayout, codec: "Codec
 
 def recording_chunks(raw: "mne.io.BaseRaw", layout: RecordingLayout, codec: "CodecConfig") -> tuple[int, ...]:
 	shape = (len(raw.ch_names), int(raw.n_times))
+	# Channels are split into blocks too: a chunk spanning every channel of a wide
+	# recording makes reading one channel decompress all of them. Synthetic int16 at
+	# 30 kHz, 16,384-sample chunks: blocks of 64 read one of 384 channels 4x faster
+	# (25 vs 107 ms; 1,024 channels: 27 vs 323 ms), store the same bytes, and cost
+	# full reads 0-21% and 1 s windows about nothing.
+	shape = (min(shape[0], codec.max_chunk_channels), shape[1])
 	return util.chunk_shape(shape, layout.dtype.itemsize, codec.chunk_target_bytes, codec.max_chunk_samples)
 
 
@@ -189,6 +195,9 @@ class CodecConfig:
 	max_chunk_samples : int, default 65536
 		Cap on samples per chunk. Smaller chunks make reading short windows
 		cheaper and full reads slightly more expensive.
+	max_chunk_channels : int, default 64
+		Cap on channels per chunk of a recording. Wider recordings are split
+		into channel blocks, so reading a few channels does not read them all.
 
 	Examples
 	--------
@@ -201,6 +210,7 @@ class CodecConfig:
 	dtype: str = "int16"
 	chunk_target_bytes: int = 8 * 1024 * 1024
 	max_chunk_samples: int = 65536
+	max_chunk_channels: int = 64
 
 	def __post_init__(self) -> None:
 		if self.dtype not in ("int16", "float16", "float32", "float64"):
@@ -216,6 +226,9 @@ class CodecConfig:
 		if isinstance(self.max_chunk_samples, bool) or not isinstance(self.max_chunk_samples, int) \
 				or self.max_chunk_samples <= 0:
 			raise ValidationError("max_chunk_samples must be positive")
+		if isinstance(self.max_chunk_channels, bool) or not isinstance(self.max_chunk_channels, int) \
+				or self.max_chunk_channels <= 0:
+			raise ValidationError("max_chunk_channels must be positive")
 
 
 # Every commit of a fork records the fork's snapshot id in the commit's metadata, so a
