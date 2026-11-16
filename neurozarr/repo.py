@@ -431,7 +431,9 @@ class Repo:
 				else repo.readonly_session(snapshot_id=self.resolve(version))
 		else:
 			session = repo.readonly_session(self._branch)
-		return zarr.open_group(store=session.store, mode="r")
+		# zarr_format=3: Icechunk holds only Zarr v3, and an unnamed format makes zarr probe
+		# for v2 metadata too -- extra store requests on every open (1.7 vs 0.7 ms each)
+		return zarr.open_group(store=session.store, mode="r", zarr_format=3)
 
 	def _dataset_root(self, version: str | None = None) -> zarr.Group:
 		key = ("_dataset", version)
@@ -823,7 +825,7 @@ class Repo:
 
 	def _root_at(self, sub_id: str, snapshot: str) -> zarr.Group:
 		session = self._icechunk_repo(sub_id).readonly_session(snapshot_id=snapshot)
-		return zarr.open_group(store=session.store, mode="r")
+		return zarr.open_group(store=session.store, mode="r", zarr_format=3)
 
 	def _blob(self, name: str, version: str | None = None, fresh: bool = False) -> bytes | None:
 		try:
@@ -1187,7 +1189,7 @@ class Repo:
 			session = repo.readonly_session(tag=version) if version and version in repo.list_tags() \
 				else repo.readonly_session(snapshot_id=version) if version \
 				else repo.readonly_session("main")
-		return zarr.open_group(store=session.store, mode="r")
+		return zarr.open_group(store=session.store, mode="r", zarr_format=3)
 
 	def subjects(self, version: str | None = None) -> list[str]:
 		"""List the subjects in the store (at ``version``: any version name).
@@ -1882,7 +1884,7 @@ class Repo:
 		for sub_id, (other_pin, their_changes) in replays.items():
 			writer = self._writer_for(sub_id)
 			source = zarr.open_group(store=self._icechunk_repo(sub_id).readonly_session(snapshot_id=other_pin).store,
-									 mode="r")
+									 mode="r", zarr_format=3)
 			_replay(source, writer.root, their_changes)
 			pins[sub_id] = writer.save(title)
 			self._writers.pop(sub_id, None)

@@ -328,7 +328,7 @@ class Writer:
 		self.plan: CodecPlan | None = None
 		# mode="a" (create if missing), never "w" -- "w" means "overwrite if exists",
 		# which silently wipes a store you reopened to add more data to.
-		self._root = zarr.open_group(store=session.store, mode="a")
+		self._root = zarr.open_group(store=session.store, mode="a", zarr_format=3)
 		# new nodes not yet in the store, written together by _flush (one call into
 		# icechunk for many nodes, not ~0.2 ms + a thread hop each). Anything that reads
 		# the store, or hands the session or root out, flushes first.
