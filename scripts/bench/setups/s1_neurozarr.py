@@ -96,9 +96,12 @@ def read(store: Path, rec_id: str, start: int | None = None, stop: int | None = 
 
 
 def search(store: Path, **entities: str) -> list[str]:
-	# the index answers this without opening any recording
+	# the index answers this without opening any recording; the filters go to find() so it
+	# prunes subjects (zone maps / Bloom filters). The index spells sub and ses with their
+	# prefix; matches() re-checks the hits against the benchmark's own reading of the id.
+	filters = {k: f"{k}-{v}" if k in ("sub", "ses") else v for k, v in entities.items()}
 	repo = _repo(store)
-	return sorted(view.path for view in repo.find() if matches(view.path, **entities))
+	return sorted(view.path for view in repo.find(**filters) if matches(view.path, **entities))
 
 
 def correct(store: Path, rec_id: str, channel: int, start: int, values: np.ndarray) -> None:
