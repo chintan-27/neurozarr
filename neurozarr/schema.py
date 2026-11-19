@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 from uuid import UUID, uuid4
@@ -28,8 +28,13 @@ class StoreManifest:
 	updated_at: str = field(default_factory=utc_now)
 	created_with: str = "unknown"
 	subject_snapshots: dict[str, str] = field(default_factory=dict)
+	# full subject-id rules when a manifest is made; a stored one gets a shape check only:
+	# its ids passed those rules when written, and each is checked again as a path segment
+	# when its repository is opened (storage_from). The full check was ~30 ms of every
+	# open of a 2,500-subject store.
+	strict: InitVar[bool] = True
 
-	def __post_init__(self) -> None:
+	def __post_init__(self, strict: bool) -> None:
 		if isinstance(self.schema_version, bool) or not isinstance(self.schema_version, int):
 			raise ValueError("store manifest schema_version must be an integer")
 		try:
@@ -46,7 +51,10 @@ class StoreManifest:
 		if not self.created_with:
 			raise ValueError("store manifest created_with cannot be empty")
 		for sub_id, snapshot in self.subject_snapshots.items():
-			Entities(sub_id)
+			if strict:
+				Entities(sub_id)
+			elif not sub_id.startswith("sub-"):
+				raise ValueError(f"store manifest subject {sub_id!r} must start with 'sub-'")
 			if not isinstance(snapshot, str) or not snapshot:
 				raise ValueError(f"store manifest snapshot for {sub_id} must be a non-empty string")
 
@@ -66,6 +74,7 @@ class StoreManifest:
 			updated_at=str(value.get("updated_at", "")),
 			created_with=str(value.get("created_with", "unknown")),
 			subject_snapshots={str(k): v for k, v in snapshots.items()},
+			strict=False,
 		)
 
 	def as_dict(self) -> dict[str, Any]:

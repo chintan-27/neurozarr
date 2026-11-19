@@ -1,0 +1,321 @@
+"""A local Icechunk repository read straight from its files, without Icechunk.
+
+Icechunk stays the only writer (commits, branches, conflicts, crash safety). Reading
+needs only the files it publishes, all documented in its format spec (version 2:
+flatbuffers, zstd-compressed, a 39-byte header):
+
+- ``repo``: every branch and tag, each naming a snapshot;
+- ``snapshots/<id>``: every node of one version -- its path, its zarr metadata
+  (``user_data``, the node's zarr.json) and, for an array, the manifests holding its
+  chunk refs. Nodes are sorted by path, so one is found by binary search;
+- ``manifests/<id>``: chunk refs per array (sorted by node id): file, offset, length;
+- ``chunks/<id>``: the bytes.
+
+Why: Icechunk's local-file path reads a chunk in 8 KiB pieces, one tokio blocking task
+each -- on one HBN EEG recording, 54 chunks (81 MB) from the OS cache took 105 ms
+through Icechunk against 21 ms as plain files, whatever the concurrency (4 to 128).
+Opening a 2,500-subject dataset's root through zarr and Icechunk took 29 ms; from the
+snapshot file, ~5 ms. Snapshots and manifests are immutable for their id, so each is
+read once per process.
+
+Anything this reader does not know -- another spec version, virtual chunks, a node or
+codec it does not expect, object storage -- raises :class:`Unsupported`, and the caller
+reads through Icechunk instead: slower, never wrong.
+"""
+
+import json
+import os
+import struct
+import threading
+from collections.abc import Callable
+from compression import zstd
+from pathlib import Path
+from typing import Any, cast
+from urllib.parse import urlparse
+
+from .log import logger
+
+_MAGIC = b"ICE\xf0\x9f\xa7\x8aCHUNK"
+_HEADER = 39  # magic (12) + implementation name (24) + spec version, file type, compression
+_SPECS = (2,)  # format spec versions read here
+_SNAPSHOT, _MANIFEST, _REPO = 1, 2, 6  # file types
+_ARRAY = 1  # NodeSnapshot.node_data_type of an array
+_B32 = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"  # Crockford's base32, as Icechunk names its objects
+_ATTR = "_neurozarr_local_repo"  # set on the store: IcechunkStore is unhashable, so no weak map
+
+Chunk = tuple[str, int, int] | bytes  # (chunk file, offset, length), or the bytes if inline
+
+
+class Unsupported(Exception):
+	"""This reader can't answer: read through Icechunk instead."""
+
+
+def local_repo(target: Any, repo_id: str) -> Path | None:
+	"""The directory of repository ``repo_id`` of a store, if the store is on this machine."""
+	if not isinstance(target, (str, os.PathLike)):
+		return None
+	text = str(target)
+	scheme = urlparse(text).scheme
+	if scheme not in ("", "file"):
+		return None
+	return Path(text[len("file://"):] if scheme == "file" else text) / repo_id
+
+
+def register(store: Any, target: Any, sub_id: str) -> None:
+	"""Note that ``store`` (a read-only session's store) belongs to a repository on this
+	machine's disk, if ``target`` is a local path."""
+	repo = local_repo(target, sub_id)
+	if repo is not None:
+		setattr(store, _ATTR, repo)
+
+
+# ---- what callers use ----------------------------------------------------------------
+
+def branch_tip(repo: Path, branch: str) -> str:
+	"""The snapshot id a branch points to (read fresh: the repo file changes on commit)."""
+	try:
+		info = _root(_load(repo / "repo", _REPO))
+		ref = _find(info, 2, branch.encode(), lambda t: t.raw(0))  # Repo.branches, by Ref.name
+		if ref is None:
+			raise Unsupported(f"no branch {branch!r}")
+		snapshot = info.table_at(4, ref.scalar(1, "<I"))  # Repo.snapshots[Ref.snapshot_index]
+		return _b32(_need(snapshot.struct_bytes(0, 12)))
+	except Unsupported:
+		raise
+	except Exception as exc:  # noqa: BLE001 -- an unreadable layout means "use Icechunk"
+		raise Unsupported(f"{repo}: {exc}") from exc
+
+
+def node_attrs(repo: Path, snapshot_id: str, path: str) -> dict[str, Any] | None:
+	"""The zarr attributes of node ``path`` (None: no such node in this version)."""
+	try:
+		node = _snapshot(repo, snapshot_id).node(path)
+		return None if node is None else dict(json.loads(_need(node.raw(2))).get("attributes", {}))
+	except Exception as exc:  # noqa: BLE001
+		raise Unsupported(f"{repo}/{path}: {exc}") from exc
+
+
+def blob(repo: Path, snapshot_id: str, path: str) -> bytes | None:
+	"""The bytes of a 1-D uint8 array of one chunk, compressed with zstd -- how the index
+	stores its tables (None: no such node in this version)."""
+	try:
+		snap = _snapshot(repo, snapshot_id)
+		node = snap.node(path)
+		if node is None:
+			return None
+		meta = json.loads(_need(node.raw(2)))
+		codecs = [c.get("name") for c in meta.get("codecs", [])]
+		shape = meta.get("shape", [])
+		chunk_shape = meta.get("chunk_grid", {}).get("configuration", {}).get("chunk_shape")
+		if meta.get("data_type") != "uint8" or len(shape) != 1 or chunk_shape != shape or codecs != ["bytes", "zstd"] \
+				or meta["codecs"][1].get("configuration", {}).get("checksum"):
+			raise Unsupported(f"{path}: not a one-chunk zstd byte array")
+		if shape[0] == 0:
+			return b""
+		refs = _refs(repo, snap, node)
+		raw = _read(repo, refs.get((0,)))
+		return bytes(meta.get("fill_value", 0) for _ in range(shape[0])) if raw is None else zstd.decompress(raw)
+	except Unsupported:
+		raise
+	except Exception as exc:  # noqa: BLE001
+		raise Unsupported(f"{repo}/{path}: {exc}") from exc
+
+
+def chunk_reader(store: Any, path: str) -> "Callable[[tuple[int, ...]], bytes | None] | None":
+	"""A function from chunk index to the chunk's stored bytes (None: never written), or
+	None when this array's chunks can't be found here."""
+	repo = getattr(store, _ATTR, None)
+	if repo is None:
+		return None
+	try:
+		session = store.session
+		if not session.read_only:
+			return None
+		snap = _snapshot(repo, session.snapshot_id)
+		node = snap.node("/" + path.strip("/"))
+		if node is None:
+			return None
+		refs = _refs(repo, snap, node)
+	except Exception as exc:  # noqa: BLE001 -- an unreadable layout means "use Icechunk"
+		logger.debug("direct chunk path unavailable for %s: %s", path, exc)
+		return None
+	return lambda index: _read(repo, refs.get(index))
+
+
+# ---- Icechunk's files ------------------------------------------------------------
+
+def _b32(raw: bytes) -> str:
+	bits = len(raw) * 8
+	pad = -bits % 5
+	n, k = int.from_bytes(raw, "big") << pad, (bits + pad) // 5
+	return "".join(_B32[(n >> 5 * (k - 1 - i)) & 31] for i in range(k))
+
+
+def _need(value: bytes | None) -> bytes:
+	if value is None:
+		raise ValueError("a required field is missing")
+	return value
+
+
+def _load(path: Path, kind: int) -> bytes:
+	with open(path, "rb") as f:
+		data = f.read()
+	if data[:12] != _MAGIC:
+		raise ValueError(f"{path}: not an Icechunk file")
+	spec, file_type, compression = data[36], data[37], data[38]
+	if spec not in _SPECS or file_type != kind or compression not in (0, 1):
+		raise Unsupported(f"{path}: spec {spec}, type {file_type}, compression {compression} not read here")
+	return zstd.decompress(data[_HEADER:]) if compression == 1 else data[_HEADER:]
+
+
+def _read(repo: Path, ref: Chunk | None) -> bytes | None:
+	if ref is None or isinstance(ref, bytes):
+		return ref
+	name, offset, length = ref
+	fd = os.open(repo / "chunks" / name, os.O_RDONLY)
+	try:
+		if length == 0:
+			length = os.fstat(fd).st_size - offset
+		data = os.pread(fd, length, offset)
+	finally:
+		os.close(fd)
+	if len(data) != length:
+		raise OSError(f"chunk {name}: short read ({len(data)} of {length} bytes)")
+	return data
+
+
+class _Table:
+	"""A flatbuffers table: fields by their index in the schema."""
+	__slots__ = ("b", "p", "vt", "vn")
+
+	def __init__(self, b: bytes, p: int):
+		self.b, self.p = b, p
+		self.vt = p - struct.unpack_from("<i", b, p)[0]
+		self.vn = struct.unpack_from("<H", b, self.vt)[0]
+
+	def _off(self, i: int) -> int:
+		o = 4 + 2 * i
+		return struct.unpack_from("<H", self.b, self.vt + o)[0] if o < self.vn else 0
+
+	def ref(self, i: int) -> int | None:
+		o = self._off(i)
+		if not o:
+			return None
+		q = self.p + o
+		return q + struct.unpack_from("<I", self.b, q)[0]
+
+	def scalar(self, i: int, fmt: str) -> int:
+		o = self._off(i)
+		return struct.unpack_from(fmt, self.b, self.p + o)[0] if o else 0
+
+	def struct_bytes(self, i: int, n: int) -> bytes | None:
+		o = self._off(i)
+		return self.b[self.p + o:self.p + o + n] if o else None
+
+	def vector(self, i: int) -> tuple[int, int]:
+		"""(position of the first element, length); empty if absent."""
+		q = self.ref(i)
+		return (0, 0) if q is None else (q + 4, struct.unpack_from("<I", self.b, q)[0])
+
+	def raw(self, i: int) -> bytes | None:
+		q = self.ref(i)
+		if q is None:
+			return None
+		n = struct.unpack_from("<I", self.b, q)[0]
+		return self.b[q + 4:q + 4 + n]
+
+	def table_at(self, i: int, k: int) -> "_Table":
+		"""Element ``k`` of field ``i``, a vector of tables."""
+		start, n = self.vector(i)
+		if not 0 <= k < n:
+			raise IndexError(k)
+		e = start + 4 * k
+		return _Table(self.b, e + struct.unpack_from("<I", self.b, e)[0])
+
+	def tables(self, i: int) -> list["_Table"]:
+		return [self.table_at(i, k) for k in range(self.vector(i)[1])]
+
+
+def _root(b: bytes) -> _Table:
+	return _Table(b, struct.unpack_from("<I", b, 0)[0])
+
+
+def _find(parent: _Table, field: int, key: bytes, key_of: Callable[[_Table], bytes | None]) -> _Table | None:
+	"""Binary search a vector of tables sorted by ``key_of`` (raw bytes order)."""
+	lo, hi = 0, parent.vector(field)[1]
+	while lo < hi:
+		mid = (lo + hi) // 2
+		if _need(key_of(parent.table_at(field, mid))) < key:
+			lo = mid + 1
+		else:
+			hi = mid
+	if lo < parent.vector(field)[1]:
+		found = parent.table_at(field, lo)
+		if key_of(found) == key:
+			return found
+	return None
+
+
+class _Snapshot:
+	def __init__(self, data: bytes, snapshot_id: str):
+		self.root = _root(data)
+		if _b32(_need(self.root.struct_bytes(0, 12))) != snapshot_id:
+			raise ValueError(f"snapshot {snapshot_id}: its id field does not match its name")
+
+	def node(self, path: str) -> _Table | None:
+		return _find(self.root, 2, path.encode(), lambda t: t.raw(1))  # Snapshot.nodes, by path
+
+
+# Parsed files, by (repository, id): immutable, so never invalidated. One lock, so threads
+# asking for the same file at once load it once -- an lru_cache let 16 prefetch threads
+# each decompress the same manifest (100 times over for one query).
+# ponytail: one global lock and no eviction; per-key locks and an LRU if many stores are open
+_LOCK = threading.Lock()
+_FILES: dict[tuple[Path, str], Any] = {}
+
+
+def _snapshot(repo: Path, snapshot_id: str) -> _Snapshot:
+	key = (repo, snapshot_id)
+	with _LOCK:
+		if key not in _FILES:
+			_FILES[key] = _Snapshot(_load(repo / "snapshots" / snapshot_id, _SNAPSHOT), snapshot_id)
+		return cast(_Snapshot, _FILES[key])
+
+
+def _manifest(repo: Path, manifest_id: str) -> _Table:
+	key = (repo, manifest_id)
+	with _LOCK:
+		if key not in _FILES:
+			man = _root(_load(repo / "manifests" / manifest_id, _MANIFEST))
+			if _b32(_need(man.struct_bytes(0, 12))) != manifest_id:
+				raise ValueError(f"manifest {manifest_id}: its id field does not match its name")
+			_FILES[key] = man
+		return cast(_Table, _FILES[key])
+
+
+def _refs(repo: Path, snap: _Snapshot, node: _Table) -> dict[tuple[int, ...], Chunk]:
+	"""Every chunk ref of an array node, from the manifests its snapshot entry names."""
+	if node.scalar(3, "<B") != _ARRAY:  # NodeSnapshot.node_data_type
+		raise Unsupported("not an array")
+	node_id = _need(node.struct_bytes(0, 8))
+	data_at = node.ref(4)  # NodeSnapshot.node_data
+	if data_at is None:
+		raise ValueError("array node without data")
+	refs: dict[tuple[int, ...], Chunk] = {}
+	for manifest_ref in _Table(node.b, data_at).tables(2):  # ArrayNodeData.manifests
+		man = _manifest(repo, _b32(_need(manifest_ref.struct_bytes(0, 12))))
+		array = _find(man, 1, node_id, lambda t: t.struct_bytes(0, 8))  # Manifest.arrays, by node id
+		if array is None:
+			continue
+		for ref in array.tables(1):  # ArrayManifest.refs
+			start, n = ref.vector(0)  # ChunkRef.index
+			index = struct.unpack_from(f"<{n}I", ref.b, start)
+			inline = ref.raw(1)
+			chunk_id = ref.struct_bytes(4, 12)
+			if inline is not None:
+				refs[index] = inline
+			elif chunk_id is not None:
+				refs[index] = (_b32(chunk_id), ref.scalar(2, "<Q"), ref.scalar(3, "<Q"))
+			else:  # location / compressed_location: a virtual ref
+				raise Unsupported("virtual chunks")
+	return refs

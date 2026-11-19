@@ -1,3 +1,7 @@
+import asyncio
+import os
+import sys
+import threading
 from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any, Callable, Iterator, NamedTuple, cast
@@ -5,8 +9,13 @@ from typing import TYPE_CHECKING, Any, Callable, Iterator, NamedTuple, cast
 import numpy as np
 import pandas as pd
 import zarr
+from numcodecs import Blosc as _NcBlosc, Zstd as _NcZstd  # type: ignore[import-untyped]
+from zarr.codecs import BloscCodec, BytesCodec, ZstdCodec
+from zarr.core.buffer import default_buffer_prototype
+from zarr.core.metadata import ArrayV3Metadata
+from zarr.core.sync import sync
 
-from . import util
+from . import direct, util
 from .entities import parse_entities
 from .items import Attrs
 from .log import logger
@@ -44,12 +53,100 @@ def _rows(array: zarr.Array, indices: list[int] | None, span: slice) -> np.ndarr
 	channel slower to read than every channel (RNS 17.6 vs 2.4 ms) -- and a chunk holds
 	all channels, so the rows in between cost no extra decoding."""
 	if indices is None:
-		return cast(np.ndarray, array[:, span])
+		return _block(array, 0, array.shape[0], span)
 	n_ch = array.shape[0]
 	rows = [i + n_ch if i < 0 else i for i in indices]
 	lo, hi = min(rows), max(rows) + 1
-	block = cast(np.ndarray, array[lo:hi, span])
+	block = _block(array, lo, hi, span)
 	return block if rows == list(range(lo, hi)) else block[np.asarray(rows) - lo]
+
+
+# The direct read path: fetch every chunk concurrently, decode each in a thread as soon
+# as its bytes arrive, straight into the output. zarr's own path decodes into a fresh
+# array per chunk and scatters it from the event loop: on one HBN EEG recording (54
+# chunks, 147 MB) a hand-built reader doing this ran in 65 ms against zarr's 95 ms, on
+# the same plain-Zarr files (4-core laptop: decoding ~170 ms of CPU was the floor).
+_FETCH = 32  # chunk requests in flight; over S3 the latencies overlap
+_POOL: ThreadPoolExecutor | None = None
+_SCRATCH = threading.local()
+
+
+def _pool() -> ThreadPoolExecutor:
+	global _POOL
+	if _POOL is None:
+		_POOL = ThreadPoolExecutor(max_workers=os.process_cpu_count() or 4, thread_name_prefix="neurozarr-decode")
+	return _POOL
+
+
+def _direct_codec(array: zarr.Array) -> Any:
+	"""A numcodecs decoder for a 2-D array stored the way the writer stores data --
+	little-endian bytes through one Blosc or Zstd -- or None (zarr reads anything else)."""
+	meta = array.metadata
+	if array.ndim != 2 or array.dtype.kind not in "biuf" or not isinstance(meta, ArrayV3Metadata):
+		return None
+	codecs = meta.codecs
+	if len(codecs) != 2 or not isinstance(codecs[0], BytesCodec) \
+			or getattr(codecs[0].endian, "value", "little") != "little" or sys.byteorder != "little":
+		return None
+	if isinstance(codecs[1], BloscCodec):
+		return _NcBlosc()  # a Blosc frame says how it was compressed
+	if isinstance(codecs[1], ZstdCodec) and not codecs[1].checksum:
+		return _NcZstd()
+	return None
+
+
+def _block(array: zarr.Array, lo: int, hi: int, span: slice) -> np.ndarray:
+	"""Rows ``lo:hi`` of a time span of a 2-D array, by the direct path when it applies."""
+	codec = _direct_codec(array)
+	start, stop, step = span.indices(array.shape[1])
+	if codec is None or step != 1 or stop <= start or hi <= lo:
+		return cast(np.ndarray, array[lo:hi, span])
+	cr, ct = array.chunks
+	out = np.empty((hi - lo, stop - start), dtype=array.dtype)
+	store, base = array.store_path.store, array.store_path.path
+	encode = cast(ArrayV3Metadata, array.metadata).chunk_key_encoding.encode_chunk_key
+	fill = array.fill_value
+
+	def place(raw: Any, i: int, j: int) -> None:
+		r0, c0 = i * cr, j * ct  # the chunk's corner, in array coordinates
+		ra, rb = max(lo, r0), min(hi, r0 + cr)
+		ca, cb = max(start, c0), min(stop, c0 + ct)
+		dst = out[ra - lo:rb - lo, ca - start:cb - start]
+		if raw is None:  # never written: zarr's fill value
+			dst[...] = fill
+			return
+		key = (array.dtype, cr, ct)
+		scratch = getattr(_SCRATCH, "chunks", {})
+		_SCRATCH.chunks = scratch
+		if key not in scratch:
+			scratch.clear()  # ponytail: one decode buffer per thread (one chunk shape at a time)
+			scratch[key] = np.empty((cr, ct), dtype=array.dtype)
+		chunk = scratch[key]
+		codec.decode(raw, out=chunk)
+		dst[...] = chunk[ra - r0:rb - r0, ca - c0:cb - c0]
+
+	coords = [(i, j) for i in range(lo // cr, (hi - 1) // cr + 1) for j in range(start // ct, (stop - 1) // ct + 1)]
+	local = direct.chunk_reader(store, base)
+	if local is not None:  # a local repository: read and decode each chunk in one thread
+		list(_pool().map(lambda ij: place(local(ij), *ij), coords))
+		return out
+
+	async def run() -> None:
+		loop = asyncio.get_running_loop()
+		gate = asyncio.Semaphore(_FETCH)
+		proto = default_buffer_prototype()
+
+		async def one(i: int, j: int) -> None:
+			key = encode((i, j))
+			async with gate:
+				buf = await store.get(f"{base}/{key}" if base else key, proto)
+			raw = None if buf is None else buf.as_numpy_array()
+			await loop.run_in_executor(_pool(), place, raw, i, j)
+
+		await asyncio.gather(*(one(i, j) for i, j in coords))
+
+	sync(run())
+	return out
 
 
 def _array(node: zarr.Group, name: str) -> zarr.Array:
