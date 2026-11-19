@@ -183,6 +183,12 @@ def cmd_rm(args: argparse.Namespace) -> int:
 	return 0
 
 
+def cmd_stats(args: argparse.Namespace) -> int:
+	done = _open(args, "a").compute_statistics(overwrite=args.overwrite)
+	print(f"staged statistics for {done} recording(s); `neurozarr commit` to publish them")
+	return 0
+
+
 def cmd_mv(args: argparse.Namespace) -> int:
 	_open(args, "a").mv(args.source, args.dest)
 	print(f"mv '{args.source}' -> '{args.dest}'")
@@ -532,6 +538,9 @@ def build_parser() -> argparse.ArgumentParser:
 	p = command("rm", cmd_rm, "stage removing a subject, session or item")
 	p.add_argument("paths", nargs="+", metavar="PATH", help="e.g. sub-03, sub-01/ses-2, sub-01/ses-1/ieeg/task-rest")
 	p.add_argument("-r", "--recursive", action="store_true", help="needed to remove a subject or session")
+
+	p = command("stats", cmd_stats, "stage per-channel statistics for recordings stored without them")
+	p.add_argument("--overwrite", action="store_true", help="recompute them for every recording")
 
 	p = command("mv", cmd_mv, "stage renaming a session or item in place")
 	p.add_argument("source", metavar="PATH")

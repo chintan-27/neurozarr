@@ -19,12 +19,12 @@ import ast
 import bisect
 from dataclasses import dataclass
 from collections.abc import Callable, Iterator
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 
 from .errors import ValidationError
-from .index import _TEXT, Summary, Table, _text
+from .index import _TEXT, FAMILIES, Summary, Table, _text
 
 if TYPE_CHECKING:
 	import pandas as pd
@@ -208,9 +208,25 @@ def mask(expr: Expr | None, table: Table, subject: dict[str, Any] | None = None,
 	n = table.n
 	if expr is None:
 		return np.ones(n, dtype=bool)
+	family = family_of(expr)
+	if isinstance(expr, Not):  # about the row: "not ch.status == 'bad'" is no bad channel
+		return ~mask(expr.part, table, subject, participant)
+	if family not in (None, _MIXED):  # ch.* / ev.*: true where any of the row's children match
+		child = mask(_strip(expr, family), table.child(family))
+		offsets = table.child_offsets(family)
+		hits = np.concatenate([[0], np.cumsum(child, dtype=np.int64)])
+		return cast(np.ndarray, hits[offsets[1:]] > hits[offsets[:-1]])
 	if isinstance(expr, And):
 		out = np.ones(n, dtype=bool)
+		# conditions on one kind of child, joined by "and", must hold for the same child
+		same: dict[str, list[Expr]] = {}
+		rest: list[Expr] = []
 		for part in expr.parts:
+			f = family_of(part)
+			(same.setdefault(f, []) if f not in (None, _MIXED) else rest).append(part)
+		for parts in same.values():
+			out &= mask(parts[0] if len(parts) == 1 else And(tuple(parts)), table, subject, participant)
+		for part in rest:
 			out &= mask(part, table, subject, participant)
 		return out
 	if isinstance(expr, Or):
@@ -218,8 +234,6 @@ def mask(expr: Expr | None, table: Table, subject: dict[str, Any] | None = None,
 		for part in expr.parts:
 			out |= mask(part, table, subject, participant)
 		return out
-	if isinstance(expr, Not):
-		return ~mask(expr.part, table, subject, participant)
 	if expr.column.startswith("participant."):
 		if subject is not None:
 			return np.full(n, _scalar_match(expr, subject.get(expr.column)))
@@ -235,6 +249,27 @@ def mask(expr: Expr | None, table: Table, subject: dict[str, Any] | None = None,
 		else:
 			out |= _cmp_mask(table, column, expr.op, expr.value)
 	return out
+
+
+_MIXED = "\x00mixed"
+
+
+def family_of(expr: Expr) -> str | None:
+	"""The kind of child an expression is about (``ch``, ``ev``), None if it names no
+	child column, _MIXED if it names several kinds or children and rows together."""
+	families = {c.split(".", 1)[0] if c.split(".", 1)[0] in FAMILIES and "." in c else None for c in columns_of(expr)}
+	return families.pop() if len(families) == 1 else _MIXED
+
+
+def _strip(expr: Expr, family: str) -> Expr:
+	"""``ch.type == 'EEG'`` as the channel table sees it: ``type == 'EEG'``."""
+	if isinstance(expr, Cmp):
+		return Cmp(expr.column[len(family) + 1:], expr.op, expr.value)
+	if isinstance(expr, Exists):
+		return Exists(expr.column[len(family) + 1:])
+	if isinstance(expr, Not):
+		return Not(_strip(expr.part, family))
+	return type(expr)(tuple(_strip(p, family) for p in expr.parts))
 
 
 def _scalar_match(expr: "Cmp | Exists", value: Any) -> bool:

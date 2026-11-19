@@ -1205,6 +1205,41 @@ class Repo:
 		self._invalidate_read_cache()
 		return result
 
+	def compute_statistics(self, overwrite: bool = False) -> int:
+		"""Stage each recording's level-0 statistics -- per channel: min, max, mean, RMS --
+		where it has none (stored before neurozarr gathered them while writing): one read
+		of each such recording. :meth:`commit` then indexes them, with the recording's
+		channels and events, so queries can use ``ch.*`` and ``ev.*``.
+
+		Parameters
+		----------
+		overwrite : bool, default False
+			Recompute them for every recording.
+
+		Returns
+		-------
+		int
+			How many recordings got statistics.
+		"""
+		if self._mode != "a":
+			raise PermissionError("repository was opened read-only")
+		from .writer import ChannelStats
+		done = 0
+		for view in self.find():
+			meta = view.meta
+			if not overwrite and nzindex.STATS_ATTR in meta:
+				continue
+			stats = ChannelStats(view.shape[0])
+			step = view.array.chunks[-1]
+			for start in range(0, view.shape[1], step):  # a chunk column at a time: bounded memory
+				stats.add(view._stored(None, slice(start, start + step)))
+			scale, offset = meta.get("data_scale"), meta.get("data_offset")
+			view.set_attrs({nzindex.STATS_ATTR: stats.result(
+				None if scale is None else np.asarray(scale, dtype=np.float64),
+				None if offset is None else np.asarray(offset, dtype=np.float64))})
+			done += 1
+		return done
+
 	@classmethod
 	def _for_migration(cls, target: StorageTarget, **storage_options: Any) -> "Repo":
 		"""Open a store that may need migrating: no schema check, writable."""

@@ -17,6 +17,7 @@ from .codecs import CodecPlan
 from .constraints import validate_segment
 from .entities import Entities
 from .errors import ValidationError, WriteConflictError
+from .index import STATS_ATTR
 
 if TYPE_CHECKING:  # mne (and matplotlib/scipy under it) costs ~1 s to import: only where used
 	import mne  # type: ignore[import-untyped]  # mne ships no type information
@@ -144,6 +145,77 @@ def encoded_chunks(raw: "mne.io.BaseRaw", layout: RecordingLayout, codec: "Codec
 		for start in range(slab, end, step):
 			stop = min(end, start + step)
 			yield start, stop, np.ascontiguousarray(block[:, start - slab:stop - slab])
+
+
+class ChannelStats:
+	"""Per-channel min, max, mean and RMS of a recording, gathered from its blocks as
+	they are written (no second pass) -- in stored values, turned into physical units
+	with the recording's scale and offset, so they agree with what a read returns."""
+
+	def __init__(self, n_channels: int):
+		self.low = np.full(n_channels, np.inf)
+		self.high = np.full(n_channels, -np.inf)
+		self.total = np.zeros(n_channels)
+		self.squares = np.zeros(n_channels)
+		self.count = np.zeros(n_channels, dtype=np.int64)
+
+	def add(self, block: np.ndarray) -> None:
+		# in the block's own type, summed in 64 bits, no float64 copy: 4 vs 24 ms for an
+		# HBN EEG chunk (129 x 16384 float32), which made statistics 15-30% of conversion
+		if block.dtype.kind == "f":
+			total = np.add.reduce(block, axis=1, dtype=np.float64)
+			if not np.isfinite(total).all():  # a NaN or inf somewhere: the careful way
+				self._add_with_missing(block)
+				return
+			squares = np.einsum("ij,ij->i", block, block, dtype=np.float64)
+		else:
+			total = np.add.reduce(block, axis=1, dtype=np.int64).astype(np.float64)
+			wide = block.astype(np.int32)  # int16 squared overflows int16, never int32
+			squares = np.einsum("ij,ij->i", wide, wide, dtype=np.int64).astype(np.float64)
+		self.low = np.minimum(self.low, block.min(axis=1))
+		self.high = np.maximum(self.high, block.max(axis=1))
+		self.total += total
+		self.squares += squares
+		self.count += block.shape[1]
+
+	def _add_with_missing(self, block: np.ndarray) -> None:
+		values = np.where(np.isfinite(block), block.astype(np.float64), np.nan)  # inf counts as missing, like NaN
+		self.count += np.isfinite(values).sum(axis=1)
+		self.low = np.fmin(self.low, np.fmin.reduce(values, axis=1))  # fmin skips NaN
+		self.high = np.fmax(self.high, np.fmax.reduce(values, axis=1))
+		self.total += np.nansum(values, axis=1)
+		self.squares += np.nansum(values * values, axis=1)
+
+	def blocks(self, chunks: "Iterator[tuple[int, int, np.ndarray]]") -> "Iterator[tuple[int, int, np.ndarray]]":
+		for start, stop, block in chunks:
+			self.add(block)
+			yield start, stop, block
+
+	def result(self, scale: "np.ndarray | None", offset: "np.ndarray | None") -> dict[str, list[float | None]]:
+		with np.errstate(invalid="ignore", divide="ignore"):
+			mean, mean_square = self.total / self.count, self.squares / self.count
+			low, high = self.low, self.high
+			if scale is not None and offset is not None:
+				ends = (scale * self.low + offset, scale * self.high + offset)
+				low, high = np.minimum(*ends), np.maximum(*ends)
+				mean_square = scale * scale * mean_square + 2 * scale * offset * mean + offset * offset
+				mean = scale * mean + offset
+			rms = np.sqrt(np.maximum(mean_square, 0))
+
+		def clean(values: np.ndarray) -> list[float | None]:
+			return [float(v) if np.isfinite(v) and n > 0 else None for v, n in zip(values, self.count)]
+		return {"min": clean(low), "max": clean(high), "mean": clean(mean), "rms": clean(rms)}
+
+
+def stats_of_array(array: zarr.Array, attrs: dict[str, Any]) -> dict[str, list[float | None]]:
+	"""Level-0 statistics of a stored recording, read back one chunk column at a time."""
+	stats = ChannelStats(array.shape[0])
+	step = array.chunks[-1]
+	for start in range(0, array.shape[-1], step):
+		stats.add(np.asarray(array[:, start:start + step]))
+	scale, offset = attrs.get("data_scale"), attrs.get("data_offset")
+	return stats.result(None if scale is None else np.asarray(scale, dtype=np.float64),
+						None if offset is None else np.asarray(offset, dtype=np.float64))
 
 
 def recording_chunks(raw: "mne.io.BaseRaw", layout: RecordingLayout, codec: "CodecConfig") -> tuple[int, ...]:
@@ -417,12 +489,20 @@ class Writer:
 	def _item_path(self, rel: str) -> str:
 		return f"{self._label}/{rel}" if rel else self._label
 
-	def _capture(self, rel: str, kind: str, meta: dict[str, Any], **details: Any) -> None:
+	def _capture(self, rel: str, kind: str, meta: dict[str, Any], events: "pd.DataFrame | None" = None,
+				 table: "pd.DataFrame | None" = None, stored: list[str] | None = None, **details: Any) -> None:
 		from .entities import parse_entities
-		from .index import make_row
+		from .index import STORED, TABLE, make_row, table_columns, with_sidecars
 		owner = rel if kind == "recording" else rel.rpartition("/")[0]
 		path = self._item_path(rel)
-		self.captured[path] = make_row(path, kind, parse_entities(owner.rsplit("/", 1)[-1]), meta, **details)
+		row = make_row(path, kind, parse_entities(owner.rsplit("/", 1)[-1]), meta, **details)
+		if events is not None:  # a recording's annotations, written as its events table
+			row = with_sidecars(row, events=table_columns(events))
+		if table is not None:  # a recording's channels/events sidecar: commit joins it to its row
+			row[TABLE] = table_columns(table)
+		if stored:  # sidecars from an earlier session: commit reads them back
+			row[STORED] = stored
+		self.captured[path] = row
 
 	def _forget(self, rel: str, below: bool = True) -> None:
 		"""Drop captured rows a later change made stale; commit re-reads those items."""
@@ -467,7 +547,9 @@ class Writer:
 			return False
 		log_progress("Writing recording", f"{group.path}/data", f"{len(item.raw.ch_names)} ch, {item.raw.n_times} samples")
 		attrs, layout, shape, chunks, compressors = self._recording_plan(item)
-		self._add_annotations(group, item.raw)
+		stored = self._stored_sidecars(path, group.path)
+		events = self._add_annotations(group, item.raw)
+		stats = ChannelStats(shape[0])
 		current = group.attrs.asdict()
 		if {**current, **attrs} != current:
 			util.set_attrs(group, attrs)
@@ -476,7 +558,7 @@ class Writer:
 			# replacing a recording with one laid out the same way (a correction): write
 			# only the chunks whose values differ -- a version then stores what changed,
 			# not a re-encoded copy of the whole recording (42 MB EDF, one sample: 24 MB)
-			for start, stop, encoded in encoded_chunks(item.raw, layout, self._codec, chunks[-1]):
+			for start, stop, encoded in stats.blocks(encoded_chunks(item.raw, layout, self._codec, chunks[-1])):
 				if not np.array_equal(array[:, start:stop], encoded):
 					array[:, start:stop] = encoded
 		else:
@@ -485,10 +567,12 @@ class Writer:
 				filters=self._codec.filters, compressors=compressors,
 				overwrite=True,  # re-converting a source into an existing store replaces it
 			)
-			for start, stop, encoded in encoded_chunks(item.raw, layout, self._codec, chunks[-1]):
+			for start, stop, encoded in stats.blocks(encoded_chunks(item.raw, layout, self._codec, chunks[-1])):
 				array[:, start:stop] = encoded
+		util.set_attrs(group, {STATS_ATTR: stats.result(layout.scale, layout.offset)})
 		self._capture(group.path, "recording",
-					  {k: v for k, v in group.attrs.asdict().items() if k != "_neurozarr_item_type"}, node=array)
+					  {k: v for k, v in group.attrs.asdict().items() if k != "_neurozarr_item_type"}, node=array,
+					  events=events, stored=stored)
 		record_write(array.nbytes)
 		log_mem()
 		return True
@@ -520,11 +604,13 @@ class Writer:
 		are small)."""
 		log_progress("Writing recording", f"{group.path}/data", f"{len(item.raw.ch_names)} ch, {item.raw.n_times} samples")
 		attrs, layout, shape, chunks, compressors = self._recording_plan(item)
+		stored = self._stored_sidecars(path, group.path)
 		events = _annotations_df(item.raw)
 		if events is not None and self._has(path, "events"):
 			events = None  # a sidecar events table, already written, wins
 		metadata = util.array_metadata(shape, layout.dtype, chunks, self._codec.filters, compressors)  # sync: not in the coroutine
 		encoder = util._blosc_encoder(metadata)
+		stats = ChannelStats(shape[0])
 
 		pending, self._pending = self._pending, []
 
@@ -532,13 +618,14 @@ class Writer:
 			target = group._async_group
 			if pending:  # its folders (and earlier small nodes), before the recording itself
 				await util.set_many(target.store_path.store, pending)
-			await target.update_attributes(attrs)
 			if events is not None:
 				await util.create_table_async(target, "events", events, {"source": "mne.Raw.annotations"},
 											  array_options=self._table_array_options, absent=True)
 			array = await util.new_array_async(target, "data", metadata)
-			await util.write_blocks_async(array, encoded_chunks(item.raw, layout, self._codec, chunks[-1]),
+			await util.write_blocks_async(array, stats.blocks(encoded_chunks(item.raw, layout, self._codec, chunks[-1])),
 										  encoder, util.cpu_count())
+			# the attributes once, after the samples: their statistics are known only now
+			await target.update_attributes({**attrs, STATS_ATTR: stats.result(layout.scale, layout.offset)})
 			return array
 
 		array = zarr.Array(group._sync(write()))
@@ -546,19 +633,27 @@ class Writer:
 		if events is not None:
 			self._made(path, "events")
 		self._capture(group.path, "recording",
-					  {k: v for k, v in group.attrs.asdict().items() if k != "_neurozarr_item_type"}, node=array)
+					  {k: v for k, v in group.attrs.asdict().items() if k != "_neurozarr_item_type"}, node=array,
+					  events=events, stored=stored)
 		record_write(array.nbytes)
 		log_mem()
 
-	def _add_annotations(self, group: zarr.Group, raw: "mne.io.BaseRaw") -> None:
+	def _stored_sidecars(self, path: tuple[str, ...], rel: str) -> list[str]:
+		"""A recording's channels/events tables that are in the store but were not written
+		by this writer (an earlier session): commit reads only those back for the index."""
+		return [name for name in ("channels", "events")
+				if self._has(path, name) and f"{self._item_path(rel)}/{name}" not in self.captured]
+
+	def _add_annotations(self, group: zarr.Group, raw: "mne.io.BaseRaw") -> "pd.DataFrame | None":
 		"""An mne.Raw's annotations are events -- store them the way BIDS does, as an
 		events table, so they survive a round trip. A recording that already has an
 		events table from its BIDS sidecar keeps that one."""
 		events = _annotations_df(raw)
 		if events is None or "events" in group:
-			return
+			return None
 		util.create_table(group, "events", events, {"source": "mne.Raw.annotations"},
 						  array_options=self._table_array_options)
+		return events
 
 	def add_table(self, item: Table, existing: ExistingPolicy = ExistingPolicy.ERROR) -> bool:
 		path = self._path_for(item.prefix, item.entities)
@@ -586,7 +681,8 @@ class Writer:
 			group._sync(util.write_table_async(group._async_group, item.name, attributes, writes,
 											   self._table_array_options, absent=not exists))
 		self._made(path, item.name)
-		self._capture(_join(group.path, item.name), "table", dict(item.meta), columns=[str(c) for c in item.df.columns])
+		self._capture(_join(group.path, item.name), "table", dict(item.meta), columns=[str(c) for c in item.df.columns],
+					  table=item.df if item.name in ("channels", "events") else None)
 		record_write(int(item.df.memory_usage(deep=True).sum()))
 		log_mem()
 		return True
@@ -646,6 +742,8 @@ class Writer:
 			array[:, window] = values
 		else:
 			array.set_orthogonal_selection((np.asarray(channels), window), values)
+		recording = cast(zarr.Group, group[name])
+		util.set_attrs(recording, {STATS_ATTR: stats_of_array(array, recording.attrs.asdict())})
 		self._forget("/".join(path), below=False)
 		record_write(values.nbytes)
 		log_mem()

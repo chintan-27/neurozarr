@@ -33,7 +33,7 @@ from typing import Any, Iterable, cast
 import numpy as np
 import zarr
 
-from .read import ArrayView, ExternalFileView, RecordingView, TableView, owns_items, views_at, views_in
+from .read import ArrayView, ExternalFileView, RecordingView, TableView, _table_df, owns_items, views_at, views_in
 
 INDEX_GROUP = "_index"
 SUMMARY = "_summary"  # never a subject id: those start with "sub-"
@@ -56,6 +56,12 @@ _BLOOM_BITS = 2048
 _BLOOM_HASHES = 4
 _SKIP_META = {"SamplingFrequency", "ch_names", "data_scale", "data_offset", "data_note"}
 _CORE = ("path", "kind", "sub", "ses", "datatype", "prefix")
+CHILDREN = "_children"  # a row's child rows: {family: {column: [values]}}
+TABLE = "_table"  # a captured channels/events table's contents, joined onto its recording at commit
+STORED = "_stored_sidecars"  # a captured recording's sidecar tables written before this session
+STATS_ATTR = "_neurozarr_stats"  # a recording's level-0 statistics, per channel, in its attrs
+STATS = ("min", "max", "mean", "rms")
+FAMILIES = ("ch", "ev")  # channels, events: queried as ch.<column>, ev.<column>
 
 
 # ---- rows ------------------------------------------------------------------------
@@ -116,13 +122,75 @@ def make_row(path: str, kind: str, entities: dict[str, Any], meta: dict[str, Any
 		if key.startswith("_") or key in _SKIP_META or not _scalar(value) or value is None:
 			continue
 		row[f"meta.{key}"] = value
+	if kind == "recording":
+		channels = _channel_columns(meta)
+		if channels:
+			row[CHILDREN] = {"ch": channels}
 	return row
+
+
+def _channel_columns(meta: dict[str, Any]) -> dict[str, list[Any]]:
+	"""A recording's channels from its own attributes: names, and the level-0 statistics
+	the writer stored (min, max, mean, rms per channel, in physical units)."""
+	names = meta.get("ch_names")
+	if not isinstance(names, list) or not names:
+		return {}
+	out: dict[str, list[Any]] = {"name": [str(n) for n in names]}
+	stats = meta.get(STATS_ATTR)
+	if isinstance(stats, dict):
+		for key in STATS:
+			values = stats.get(key)
+			if isinstance(values, list) and len(values) == len(names):
+				out[key] = values
+	return out
+
+
+def table_columns(df: Any) -> dict[str, list[Any]]:
+	"""A table's columns as JSON-safe lists (None for missing), for an index row."""
+	out: dict[str, list[Any]] = {}
+	for name in df.columns:
+		values = df[name].tolist()
+		out[str(name)] = [None if v is None or (isinstance(v, float) and math.isnan(v))
+						  else v.item() if hasattr(v, "item") else v if _scalar(v) else str(v) for v in values]
+	return out
+
+
+def with_sidecars(row: dict[str, Any], channels: dict[str, list[Any]] | None = None,
+				  events: dict[str, list[Any]] | None = None) -> dict[str, Any]:
+	"""A recording's row with its channels.tsv joined onto its channels (by name, in the
+	recording's own channel order) and its events.tsv as its events."""
+	kids = dict(row.get(CHILDREN, {}))
+	if channels:
+		own = kids.get("ch", {})
+		names = own.get("name")
+		if names and "name" in channels:
+			at = {str(n): i for i, n in enumerate(channels["name"])}
+			picks = [at.get(str(n)) for n in names]
+			joined = dict(own)
+			for col, values in channels.items():
+				if col != "name" and col not in own:
+					joined[col] = [None if i is None else values[i] for i in picks]
+			kids["ch"] = joined
+		else:  # no channel names of its own to join on: the table as it is
+			kids["ch"] = channels
+	if events is not None:
+		if any(events.values()):
+			kids["ev"] = events
+		else:
+			kids.pop("ev", None)
+	out = {k: v for k, v in row.items() if k != CHILDREN}
+	if kids:
+		out[CHILDREN] = kids
+	return out
 
 
 def row_of(view: Any) -> dict[str, Any]:
 	"""The index row for one item view."""
 	if isinstance(view, RecordingView):
-		return make_row(view.path, "recording", view.entities, view.meta, view.array)
+		row = make_row(view.path, "recording", view.entities, view.meta, view.array)
+		channels, events = view.channels(), view.events()
+		return with_sidecars(row, table_columns(channels) if len(channels) else None,
+							 table_columns(events) if len(events) else None)
 	if isinstance(view, TableView):
 		return make_row(f"{view.path}/{view.name}", "table", view.entities, view.meta, columns=view.columns)
 	if isinstance(view, ArrayView):
@@ -159,17 +227,28 @@ def encode(rows: list[dict[str, Any]], header: dict[str, Any] | None = None,
 	Nothing is pickled: a blob from anywhere is safe to read.
 	"""
 	rows = sorted(rows, key=lambda r: r["path"])
-	columns: dict[str, Column] = {}
-	for name in sorted({key for row in rows for key in row} - {"path"}):
-		values = [row.get(name) for row in rows]
-		if _classify(values) == "num":
-			columns[name] = ("num", np.array([np.nan if v is None else float(v) for v in values]), [])
-		else:
-			texts = [None if v is None else _text(v) for v in values]
-			dictionary = sorted({t for t in texts if t is not None})
-			lookup = {t: i for i, t in enumerate(dictionary)}
-			columns[name] = ("cat", np.array([-1 if t is None else lookup[t] for t in texts], dtype=np.int32), dictionary)
-	return _encode_columns([r["path"] for r in rows], columns, header, buffers)
+	columns = {name: _column([row.get(name) for row in rows])
+			   for name in sorted({key for row in rows for key in row} - {"path", CHILDREN})}
+	# a row's children (its channels, its events) as flat columns: row i's are the
+	# positions offsets[i]:offsets[i+1] -- no path per child, so no JSON per child
+	children: dict[str, tuple[np.ndarray, dict[str, Column]]] = {}
+	for family in sorted({f for row in rows for f in row.get(CHILDREN, {})}):
+		parts = [row.get(CHILDREN, {}).get(family, {}) for row in rows]
+		counts = [max((len(v) for v in part.values()), default=0) for part in parts]
+		names = sorted({name for part in parts for name in part})
+		flat = {name: [v for part, k in zip(parts, counts) for v in (part.get(name) or [None] * k)] for name in names}
+		children[family] = (np.concatenate([[0], np.cumsum(counts, dtype=np.int64)]).astype(np.int64),
+							{name: _column(values) for name, values in flat.items()})
+	return _encode_columns([r["path"] for r in rows], columns, header, buffers, children)
+
+
+def _column(values: list[Any]) -> "Column":
+	if _classify(values) == "num":
+		return ("num", np.array([np.nan if v is None else float(v) for v in values]), [])
+	texts = [None if v is None else _text(v) for v in values]
+	dictionary = sorted({t for t in texts if t is not None})
+	lookup = {t: i for i, t in enumerate(dictionary)}
+	return ("cat", np.array([-1 if t is None else lookup[t] for t in texts], dtype=np.int32), dictionary)
 
 
 # ("num", float64 values, []) or ("cat", int32 codes, sorted dictionary)
@@ -177,7 +256,8 @@ Column = tuple[str, np.ndarray, list[str]]
 
 
 def _encode_columns(paths: list[str], columns: dict[str, Column], header: dict[str, Any] | None,
-					buffers: dict[str, np.ndarray] | None) -> bytes:
+					buffers: dict[str, np.ndarray] | None,
+					children: "dict[str, tuple[np.ndarray, dict[str, Column]]] | None" = None) -> bytes:
 	"""Already-columnar data -> a blob; ``paths`` sorted, every array in that row order."""
 	spec: dict[str, Any] = {}
 	parts: list[bytes] = []
@@ -194,8 +274,12 @@ def _encode_columns(paths: list[str], columns: dict[str, Column], header: dict[s
 	for name, (kind, array, dictionary) in sorted(columns.items()):
 		spec[name] = {"type": kind, **({"values": dictionary} if kind == "cat" else {}), **put(array)}
 	extra = {name: put(array) for name, array in (buffers or {}).items()}
-	head = json.dumps({"n": len(paths), "paths": paths, "columns": spec,
-					   "buffers": extra, **(header or {})}, separators=(",", ":")).encode()
+	kids = {family: {"offsets": put(offsets),
+					 "columns": {name: {"type": kind, **({"values": dictionary} if kind == "cat" else {}), **put(array)}
+								 for name, (kind, array, dictionary) in sorted(cols.items())}}
+			for family, (offsets, cols) in sorted((children or {}).items())}
+	head = json.dumps({"n": len(paths), "paths": paths, "columns": spec, "buffers": extra,
+					   **({"children": kids} if kids else {}), **(header or {})}, separators=(",", ":")).encode()
 	return _MAGIC + struct.pack("<Q", len(head)) + head + b"".join(parts)
 
 
@@ -293,6 +377,24 @@ class Table:
 		codes, dictionary = self._array(entry), entry["values"]
 		return [None if codes[i] < 0 else dictionary[codes[i]] for i in picked]
 
+	@property
+	def families(self) -> list[str]:
+		"""Kinds of child rows this table holds (``ch``: channels, ``ev``: events)."""
+		return list(self.header.get("children", {}))
+
+	def child_offsets(self, family: str) -> np.ndarray:
+		"""Row i's children of ``family`` are child rows offsets[i]:offsets[i + 1]."""
+		spec = self.header.get("children", {}).get(family)
+		return np.zeros(self.n + 1, dtype=np.int64) if spec is None else self._array(spec["offsets"])
+
+	def child(self, family: str) -> "Table":
+		"""The child rows of ``family`` as a table of their own (sharing this one's buffers)."""
+		spec = self.header.get("children", {}).get(family)
+		if spec is None:
+			return Table({"n": 0, "paths": [], "columns": {}, "buffers": {}}, memoryview(b""))
+		offsets = self.child_offsets(family)
+		return Table({"n": int(offsets[-1]), "paths": [], "columns": spec["columns"], "buffers": {}}, self._body)
+
 	def row(self, i: int) -> dict[str, Any]:
 		return {name: value for name in self.columns
 				if (value := self.values(name, np.array([i]))[0]) is not None}
@@ -301,7 +403,15 @@ class Table:
 		# each column decoded once, then the rows assembled: row(i) per row decoded every
 		# column again for each one (719 lookups for a 14-row subject, half a commit)
 		columns = {name: self.values(name) for name in self.columns}
-		return [{name: column[i] for name, column in columns.items() if column[i] is not None} for i in range(self.n)]
+		out = [{name: column[i] for name, column in columns.items() if column[i] is not None} for i in range(self.n)]
+		for family in self.families:
+			offsets, child = self.child_offsets(family), self.child(family)
+			values = {name: child.values(name) for name in child.columns if name != "path"}
+			for i, row in enumerate(out):
+				lo, hi = int(offsets[i]), int(offsets[i + 1])
+				if hi > lo:
+					row.setdefault(CHILDREN, {})[family] = {name: column[lo:hi] for name, column in values.items()}
+		return out
 
 	def subject_spans(self) -> tuple[list[str], np.ndarray, np.ndarray]:
 		"""A packed index's subjects and the [start, stop) of each one's rows."""
@@ -441,7 +551,17 @@ def update_subject(previous: "Table | None", root: zarr.Group, sub_id: str, chan
 		path = full(rel)
 		for key in [k for k in rows if k == path or k.startswith(path + "/")]:
 			del rows[key]
-	rows.update(captured)
+		parent, _, name = path.rpartition("/")
+		if name in ("channels", "events") and rows.get(parent, {}).get("kind") == "recording":
+			rows[parent] = with_sidecars(rows[parent], events={}) if name == "events" else \
+				{**rows[parent], CHILDREN: {k: v for k, v in rows[parent].get(CHILDREN, {}).items() if k != "ch"}}
+	# a recording's channels/events tables, as the writer captured them: joined to its row
+	sidecars: dict[str, dict[str, Any]] = {}
+	for path, row in captured.items():
+		parent, _, name = path.rpartition("/")
+		if TABLE in row:
+			sidecars.setdefault(parent, {})[name] = row[TABLE]
+	rows.update({path: {k: v for k, v in row.items() if k not in (TABLE, STORED)} for path, row in captured.items()})
 
 	def recording(path: str) -> bool:
 		return rows.get(path, {}).get("kind") == "recording"
@@ -483,6 +603,15 @@ def update_subject(previous: "Table | None", root: zarr.Group, sub_id: str, chan
 		for view in views_in(cast(zarr.Group, root[tree]), full(tree)):
 			row = row_of(view)
 			rows.setdefault(row["path"], row)
+	for path, row in rows.items():
+		if row.get("kind") != "recording" or (path not in captured and path not in sidecars):
+			continue
+		found = sidecars.get(path, {})
+		earlier = [name for name in captured.get(path, {}).get(STORED, []) if name not in found]
+		if earlier:  # written now, next to sidecars from an earlier session: read those back
+			group = cast(zarr.Group, root[path[len(sub_id) + 1:]])
+			found.update({name: table_columns(_table_df(group[name])) for name in earlier})
+		rows[path] = with_sidecars(row, found.get("channels"), found.get("events"))
 	sessions = set(previous.header["sessions"]) if previous is not None else set()
 	session_attrs = dict(previous.header["session_attrs"]) if previous is not None else {}
 	for rel in [*changes["removed"], *(old for old, _ in moved)]:
@@ -546,6 +675,18 @@ def stats_of(table: Table, blob_digest: str) -> SubjectStats:
 		else:
 			codes, values = table.codes(name)
 			sets[name] = {values[c] for c in np.unique(codes) if c >= 0}
+	for family in table.families:  # ch.<column>, ev.<column>: pruned the same way
+		child = table.child(family)
+		for name in child.columns[1:]:
+			full = f"{family}.{name}"
+			if child.kind_of(name) == "num":
+				column = child.num(name)
+				present = column[~np.isnan(column)]
+				if present.size:
+					row[f"zmin.{full}"], row[f"zmax.{full}"] = float(present.min()), float(present.max())
+			else:
+				codes, values = child.codes(name)
+				sets[full] = {values[c] for c in np.unique(codes) if c >= 0}
 	return SubjectStats(row, sets)
 
 
@@ -659,9 +800,10 @@ def pack(previous: "Table | None", stale: dict[str, "Table | None"]) -> bytes:
 	``stale`` subjects replaced by their current index (None = removed).
 
 	Rows stay sorted by path, so each subject's rows are one contiguous range, recorded
-	in the header with the subject's own index header and column types. A column that is
-	numeric in some subjects and text in others is stored both ways, so each subject's
-	slice reads it back exactly as its own index had it.
+	with the subject's own index header and column types. A column that is numeric in
+	some subjects and text in others is stored both ways, so each subject's slice reads
+	it back exactly as its own index had it. Children (channels, events) follow their
+	rows, the same way.
 	"""
 	parts: list[tuple[Table, np.ndarray]] = []
 	headers: dict[str, dict[str, Any]] = {}
@@ -669,24 +811,31 @@ def pack(previous: "Table | None", stale: dict[str, "Table | None"]) -> bytes:
 		kept = {sub: info for sub, info in previous.packed_subjects().items() if sub not in stale}
 		ranges = [np.arange(info["start"], info["stop"]) for info in kept.values()]
 		parts.append((previous, np.concatenate(ranges) if ranges else np.zeros(0, np.intp)))
-		headers.update({sub: {"header": info["header"], "types": info["types"]} for sub, info in kept.items()})
+		headers.update({sub: {k: info[k] for k in ("header", "types", "child_types") if k in info}
+						for sub, info in kept.items()})
 	for sub, table in stale.items():
 		if table is not None:
 			parts.append((table, np.arange(table.n)))
 			headers[sub] = {"header": {k: v for k, v in table.header.items() if k not in _FORMAT_KEYS},
-							"types": {name: entry["type"] for name, entry in table.header["columns"].items()}}
+							"types": {name: entry["type"] for name, entry in table.header["columns"].items()},
+							"child_types": {family: {name: entry["type"] for name, entry in spec["columns"].items()}
+											for family, spec in table.header.get("children", {}).items()}}
 	paths = [p for t, rows in parts for p in (t.paths[i] for i in rows)]
 	order = np.array(sorted(range(len(paths)), key=paths.__getitem__), dtype=np.intp)
 	paths = [paths[i] for i in order]
-	columns: dict[str, Column] = {}
-	for name in sorted({n.removesuffix(_TEXT) for t, _ in parts for n in t.header["columns"]}):
-		kinds = set().union(*({"num", "cat"} if k == "both" else {k} for t, _ in parts if (k := _kind_in(t, name))))
-		if "num" in kinds:
-			columns[name] = ("num", np.concatenate([_num_in(t, name)[rows] for t, rows in parts])[order], [])
-		if "cat" in kinds:
-			codes, dictionary = _merge_codes([(*_codes_in(t, name), rows) for t, rows in parts])
-			columns[name + _TEXT if "num" in kinds else name] = ("cat", codes[order], dictionary)
-	# each subject's rows are contiguous; their order is that of "<sub>/" prefixes
+	columns = _merge_columns(parts, order)
+	children: dict[str, tuple[np.ndarray, dict[str, Column]]] = {}
+	for family in sorted({f for t, _ in parts for f in t.families}):
+		kid_parts, counts = [], []
+		for t, rows in parts:
+			offsets = t.child_offsets(family)
+			n = offsets[rows + 1] - offsets[rows]
+			kid_parts.append((t.child(family), _ranges(offsets[rows], n)))
+			counts.append(n)
+		count = np.concatenate(counts) if counts else np.zeros(0, np.int64)
+		first = np.concatenate([[0], np.cumsum(count)])[:-1]
+		children[family] = (np.concatenate([[0], np.cumsum(count[order])]).astype(np.int64),
+							_merge_columns(kid_parts, _ranges(first[order], count[order])))
 	# The spans are arrays and the subjects' own headers a JSON buffer read only on demand:
 	# as one JSON header they were 1.5 of 1.8 MB, parsed by every query (23 ms of 2,500 subjects')
 	ids = sorted(headers, key=lambda sub: sub + "/")
@@ -700,7 +849,31 @@ def pack(previous: "Table | None", stale: dict[str, "Table | None"]) -> bytes:
 	info = json.dumps({sub: headers[sub] for sub in ids}, separators=(",", ":")).encode()
 	return _encode_columns(paths, columns, {"subject_ids": ids}, {
 		"subject_start": np.array(starts, dtype=np.int64), "subject_stop": np.array(stops, dtype=np.int64),
-		"subject_info": np.frombuffer(info, dtype=np.uint8)})
+		"subject_info": np.frombuffer(info, dtype=np.uint8)}, children)
+
+
+def _ranges(starts: np.ndarray, counts: np.ndarray) -> np.ndarray:
+	"""The positions start..start+count-1 of every (start, count), concatenated."""
+	counts = np.asarray(counts, dtype=np.int64)
+	total = int(counts.sum())
+	if total == 0:
+		return np.zeros(0, np.intp)
+	within = np.arange(total) - np.repeat(np.cumsum(counts) - counts, counts)
+	return (np.repeat(np.asarray(starts, dtype=np.int64), counts) + within).astype(np.intp)
+
+
+def _merge_columns(parts: list[tuple["Table", np.ndarray]], order: np.ndarray) -> dict[str, "Column"]:
+	"""The columns of ``parts`` (each a table and the rows taken from it) as one set of
+	columns, in ``order`` (positions in the parts' concatenated rows)."""
+	columns: dict[str, Column] = {}
+	for name in sorted({n.removesuffix(_TEXT) for t, _ in parts for n in t.header["columns"]}):
+		kinds = set().union(*({"num", "cat"} if k == "both" else {k} for t, _ in parts if (k := _kind_in(t, name))))
+		if "num" in kinds:
+			columns[name] = ("num", np.concatenate([_num_in(t, name)[rows] for t, rows in parts])[order], [])
+		if "cat" in kinds:
+			codes, dictionary = _merge_codes([(*_codes_in(t, name), rows) for t, rows in parts])
+			columns[name + _TEXT if "num" in kinds else name] = ("cat", codes[order], dictionary)
+	return columns
 
 
 def _kind_in(table: "Table", name: str) -> str | None:
@@ -723,22 +896,54 @@ def _codes_in(table: "Table", name: str) -> tuple[np.ndarray, list[str]]:
 	return table.codes(name)
 
 
-class Slice(Table):
+class _Window(Table):
+	"""Some rows of another table, sharing its buffers (no copy)."""
+
+	def __init__(self, header: dict[str, Any], base: Table, rows: slice):
+		super().__init__(header, base._body)
+		self._base, self._range = base, rows
+
+	def _array(self, entry: dict[str, Any]) -> np.ndarray:
+		return self._base._array(entry)[self._range]
+
+
+def _typed(spec: dict[str, Any], types: dict[str, str]) -> dict[str, Any]:
+	"""A subject's columns in a packed index: the half (numeric or text) it had."""
+	return {name: spec[name + _TEXT] if kind == "cat" and name + _TEXT in spec else spec[name]
+			for name, kind in types.items()}
+
+
+class Slice(_Window):
 	"""One subject's rows of a packed index, read as that subject's own index: same
 	header, same columns with the same types, sharing the packed buffers (no copy)."""
 
 	def __init__(self, packed: Table, sub_id: str):
 		info = packed.packed_subjects()[sub_id]
 		start, stop = info["start"], info["stop"]
-		spec = packed.header["columns"]
-		columns = {name: spec[name + _TEXT] if kind == "cat" and name + _TEXT in spec else spec[name]
-				   for name, kind in info["types"].items()}
 		super().__init__({**info["header"], "n": stop - start, "paths": packed.paths[start:stop],
-						  "columns": columns, "buffers": {}}, packed._body)
-		self._packed, self._range = packed, slice(start, stop)
+						  "columns": _typed(packed.header["columns"], info["types"]), "buffers": {}},
+						 packed, slice(start, stop))
+		self._packed, self._info = packed, info
 
-	def _array(self, entry: dict[str, Any]) -> np.ndarray:
-		return self._packed._array(entry)[self._range]
+	@property
+	def families(self) -> list[str]:
+		return list(self._info.get("child_types", {}))
+
+	def child_offsets(self, family: str) -> np.ndarray:
+		if family not in self._info.get("child_types", {}):
+			return np.zeros(self.n + 1, dtype=np.int64)
+		offsets = self._packed.child_offsets(family)[self._range.start:self._range.stop + 1]
+		return offsets - offsets[0]
+
+	def child(self, family: str) -> Table:
+		types = self._info.get("child_types", {}).get(family)
+		if types is None:
+			return super().child(family)  # empty
+		offsets = self._packed.child_offsets(family)
+		lo, hi = int(offsets[self._range.start]), int(offsets[self._range.stop])
+		spec = self._packed.header["children"][family]["columns"]
+		return _Window({"n": hi - lo, "paths": [], "columns": _typed(spec, types), "buffers": {}},
+					   self._packed, slice(lo, hi))
 
 
 def row_subjects(packed: Table, summary: "Summary") -> np.ndarray:
