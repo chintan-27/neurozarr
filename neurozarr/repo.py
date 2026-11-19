@@ -1,5 +1,6 @@
 from contextlib import contextmanager
 from dataclasses import replace
+from functools import partial
 from importlib.metadata import PackageNotFoundError, version as package_version
 from pathlib import Path
 from urllib.parse import urlparse
@@ -32,7 +33,8 @@ from .schema import MANIFEST_ATTR, SCHEMA_VERSION, StoreManifest, utc_now
 from .storage import StorageTarget, storage_from
 from . import direct, index as nzindex, state, util
 from .entities import parse_entities
-from .query import QueryResult, _scalar_match, mask as query_mask, parse as parse_query, prune as prune_query, subject_values
+from .query import QueryResult, _scalar_match, mask as query_mask, parse as parse_query, prune as prune_query, \
+	show as show_query, subject_values
 from .codecs import CodecPlan
 from .writer import CodecConfig, ExistingPolicy, Writer, _clashes, _copy_node, copy_chunks, landed_fork
 
@@ -1347,7 +1349,7 @@ class Repo:
 		return overview
 
 	def find(self, datatype: str | None = None, sub: str | None = None, version: str | None = None,
-			 **entities: Any) -> Iterator[RecordingView]:
+			 **entities: Any) -> QueryResult:
 		"""Search the whole store for recordings matching a set of BIDS entities.
 
 		A shorthand for :meth:`query` with ``kind="recording"`` and equality filters,
@@ -1365,10 +1367,11 @@ class Repo:
 			BIDS entities to match, e.g. ``task="Rest", run=1``. Values are
 			compared as strings, so ``run=1`` and ``run="1"`` both match.
 
-		Yields
-		------
-		RecordingView
-			Each matching recording.
+		Returns
+		-------
+		QueryResult
+			The matching recordings: iterate for each one's view; ``len()``, ``.paths``,
+			``.df`` and ``.explain()`` without opening any.
 
 		Examples
 		--------
@@ -1377,7 +1380,7 @@ class Repo:
 		"""
 		filters: dict[str, Any] = {k: v for k, v in (("datatype", datatype), ("sub", sub)) if v is not None}
 		filters.update({k: str(v) for k, v in entities.items()})
-		yield from self.query(kind="recording", version=version, **filters)
+		return self.query(kind="recording", version=version, **filters)
 
 	def query(self, expression: str | None = None, *, kind: str | None = None, version: str | None = None,
 			  include_staged: bool = False, **filters: Any) -> QueryResult:
@@ -1414,6 +1417,9 @@ class Repo:
 		gone = self._removed_subjects if include_staged and version is None else set()
 		tables: dict[str, tuple[Any, dict[str, Any]]] = {}
 		big: "tuple[Any, np.ndarray, None, Any] | None" = None  # rows of the packed index
+		sources = {"packed index": 0, "delta index": 0, "own index": 0, "staged": 0}
+		checked = 0
+		picked: list[str] = []
 		small: list[tuple[str, tuple[Any, np.ndarray, str | None, Any]]] = []  # one subject each
 		if summary is not None:
 			picked = [summary.subjects[i] for i in np.nonzero(prune_query(expr, summary))[0]]
@@ -1437,6 +1443,8 @@ class Repo:
 					current = {s for s in picked if where["subjects"].get(s) == digests[s]
 							   and s not in gone and s not in staged and s not in taken}
 					taken |= current
+					sources["delta index" if delta else "packed index"] = len(current)
+					checked += packed.n
 					row_subject = nzindex.row_subjects(packed, summary)
 					use = np.zeros(summary.table.n + 1, dtype=bool)  # the extra last slot: rows of no subject (-1)
 					use[[cast(int, summary.table.find(s)) for s in current]] = True
@@ -1457,11 +1465,14 @@ class Repo:
 				table = self._subject_table(sub_id, version)
 				if table is not None:
 					tables[sub_id] = (table, subject_values(summary, summary.table.find(sub_id) or 0, wanted))
+			sources["own index"] = len(tables)
+		sources["staged"] = sum(1 for sub_id in staged if sub_id not in gone)
 		for sub_id, table in staged.items():  # the delta: evaluated whatever the summary says
 			if sub_id not in gone:
 				tables[sub_id] = (table, {f"participant.{k}": v for k, v in table.header["attrs"].items()})
 		for sub_id in tables:
 			table, subject = tables[sub_id]
+			checked += table.n
 			rows = np.nonzero(query_mask(expr, table, subject))[0]
 			if rows.size:
 				small.append((sub_id, (table, rows, sub_id, subject)))
@@ -1481,8 +1492,10 @@ class Repo:
 			if at < len(packed_rows):
 				parts.append((packed_table, packed_rows[at:], None, context))
 		roots = {sub_id: self._writers[sub_id].root for sub_id in staged}
+		plan = {"query": show_query(expr), "version": version or self._branch, "rows_checked": checked,
+				"subjects": summary.table.n if summary is not None else 0, "kept": len(picked), "sources": sources}
 		return QueryResult(parts, lambda sub_id, path, item_kind: self._view(sub_id, path, item_kind, version,
-																				  roots.get(sub_id)))
+																				  roots.get(sub_id)), plan)
 
 	def _staged_tables(self) -> dict[str, Any]:
 		"""Subject indexes with this Repo's staged changes applied -- what commit would publish."""
@@ -1528,21 +1541,21 @@ class Repo:
 		read, so walking query results to list paths and entities costs nothing."""
 		rel = path[len(sub_id) + 1:]
 		write = self._write_back()
-
-		def node(at: str) -> Any:
-			base = root if root is not None else self.root_of(sub_id, version)
-			return base[at] if at else base
-
+		node = partial(self._node_at, sub_id, version, root)  # a closure per view was ~1/3 of listing 10,000
 		if kind == "recording":
-			return RecordingView(lambda: node(rel), parse_entities(rel.rsplit("/", 1)[-1]), path, write)
+			return RecordingView(partial(node, rel), rel.rsplit("/", 1)[-1], path, write)
 		parent_rel, _, name = rel.rpartition("/")
 		parent_path = f"{sub_id}/{parent_rel}" if parent_rel else sub_id
 		entities = parse_entities(parent_path.rsplit("/", 1)[-1])
 		if kind == "table":
-			return TableView(lambda: node(parent_rel), name, entities, parent_path, write)
+			return TableView(partial(node, parent_rel), name, entities, parent_path, write)
 		if kind == "array":
-			return ArrayView(lambda: node(rel), name, entities, parent_path, write)
-		return ExternalFileView(lambda: node(rel), name, entities, parent_path, write)
+			return ArrayView(partial(node, rel), name, entities, parent_path, write)
+		return ExternalFileView(partial(node, rel), name, entities, parent_path, write)
+
+	def _node_at(self, sub_id: str, version: str | None, root: zarr.Group | None, at: str) -> Any:
+		base = root if root is not None else self.root_of(sub_id, version)
+		return base[at] if at else base
 
 	# ---- versioning -------------------------------------------------------
 

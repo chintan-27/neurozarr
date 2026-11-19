@@ -325,6 +325,61 @@ def _rename_sub(expr: Expr) -> Expr:
 
 # ---- results -------------------------------------------------------------------------
 
+def show(expr: Expr | None) -> str:
+	"""An expression as query text, the way parse() reads it."""
+	if expr is None:
+		return "(everything)"
+	if isinstance(expr, Cmp):
+		return f"{expr.column} {expr.op} {expr.value!r}"
+	if isinstance(expr, Exists):
+		return f"exists({expr.column})"
+	if isinstance(expr, Not):
+		return f"not ({show(expr.part)})"
+	joined = f" {'and' if isinstance(expr, And) else 'or'} ".join(
+		f"({show(p)})" if isinstance(p, (And, Or)) else show(p) for p in expr.parts)
+	return joined
+
+
+def _size(n: int) -> str:
+	for unit, scale in (("GB", 1e9), ("MB", 1e6), ("KB", 1e3)):
+		if n >= scale:
+			return f"{n / scale:,.1f} {unit}"
+	return f"{n} bytes"
+
+
+@dataclass
+class Explanation:
+	"""How a query was answered, and what reading its results in full would take."""
+
+	query: str
+	version: str
+	subjects: int  # in this version
+	kept: int  # after the summary ruled out the subjects that can't match
+	sources: dict[str, int]  # index part -> subjects answered from it
+	rows_checked: int
+	matches: int
+	match_subjects: int
+	kinds: dict[str, int]
+	chunks: int  # chunks holding the matched recordings and arrays
+	nbytes: int  # their samples, uncompressed
+	hours: float  # recordings' total duration
+
+	def __str__(self) -> str:
+		ruled_out = self.subjects - self.kept
+		sources = " · ".join(f"{name}: {n:,} subject{'s' * (n != 1)}" for name, n in self.sources.items() if n) or "none"
+		kinds = ", ".join(f"{n:,} {kind}{'s' * (n != 1)}" for kind, n in sorted(self.kinds.items()))
+		return "\n".join([
+			f"query     {self.query}",
+			f"version   {self.version}",
+			f"subjects  {self.subjects:,} -> {self.kept:,} after the summary ({ruled_out:,} ruled out without reading)",
+			f"index     {sources}; {self.rows_checked:,} rows checked",
+			f"matches   {self.matches:,} item{'s' * (self.matches != 1)} in {self.match_subjects:,} subject"
+			f"{'s' * (self.match_subjects != 1)}{f' ({kinds})' if kinds else ''}",
+			f"to read   {self.chunks:,} chunk{'s' * (self.chunks != 1)}, {_size(self.nbytes)} uncompressed"
+			+ (f", {self.hours:,.1f} h of recording" if self.hours else ""),
+		])
+
+
 class QueryResult:
 	"""The items a query matched, in path order.
 
@@ -338,9 +393,35 @@ class QueryResult:
 	"""
 
 	def __init__(self, parts: "list[tuple[Table, np.ndarray, str | None, Any]]",
-				 view_of: "Callable[[str, str, str], Any]"):
+				 view_of: "Callable[[str, str, str], Any]", plan: dict[str, Any] | None = None):
 		self._parts = parts
 		self._view_of = view_of
+		self._plan = plan or {}
+
+	def explain(self) -> Explanation:
+		"""How this query was answered -- subjects ruled out by the summary, which parts of
+		the index answered it -- and what reading every match in full would take. From the
+		index alone: nothing is opened."""
+		kinds: dict[str, int] = {}
+		subjects: set[str] = set()
+		chunks = nbytes = 0
+		seconds = 0.0
+		for table, rows, sub, _ in self._parts:
+			paths = table.paths
+			subjects.update([sub] if sub is not None else (paths[i].split("/", 1)[0] for i in rows))
+			for kind, shape, chunk, size, duration in zip(
+					table.values("kind", rows), table.values("shape", rows), table.values("chunks", rows),
+					table.num("nbytes")[rows], table.num("duration_s")[rows]):
+				kinds[kind] = kinds.get(kind, 0) + 1
+				if shape and chunk:
+					dims = zip(map(int, str(shape).split("x")), map(int, str(chunk).split("x")))
+					chunks += int(np.prod([-(-n // c) for n, c in dims]))
+				nbytes += 0 if np.isnan(size) else int(size)
+				seconds += 0.0 if np.isnan(duration) else float(duration)
+		plan = self._plan
+		return Explanation(plan.get("query", ""), plan.get("version", ""), plan.get("subjects", 0),
+						   plan.get("kept", 0), plan.get("sources", {}), plan.get("rows_checked", 0),
+						   len(self), len(subjects), kinds, chunks, nbytes, seconds / 3600)
 
 	def __len__(self) -> int:
 		return sum(len(rows) for _, rows, _, _ in self._parts)

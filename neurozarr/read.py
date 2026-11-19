@@ -379,10 +379,10 @@ class RecordingView:
 		``"sub-001/ses-1/ieeg/task-Rest_run-1"``.
 	"""
 
-	def __init__(self, group: "zarr.Group | Callable[[], zarr.Group]", entities: dict, path: str,
+	def __init__(self, group: "zarr.Group | Callable[[], zarr.Group]", entities: "dict | str", path: str,
 				 _write: "WriteBack | None" = None):
 		self._node: Any = group
-		self.entities, self.path = entities, path
+		self._entities, self.path = entities, path  # a group name is parsed on first use
 		self._write = _write
 		self._data: zarr.Array | None = None
 		# decoded chunks of recent narrow reads, by (channels, chunk index): a loop of
@@ -390,6 +390,13 @@ class RecordingView:
 		self._chunks: "OrderedDict[tuple[Any, int], np.ndarray | Future[np.ndarray]]" = OrderedDict()
 		self._last_chunk: tuple[Any, int] | None = None
 		self._names: list | None = None  # channel names, read once when a pick is a name
+
+	@property
+	def entities(self) -> dict:
+		"""BIDS entities of this recording, e.g. ``{"task": "Rest", "run": "1"}``."""
+		if isinstance(self._entities, str):
+			self._entities = parse_entities(self._entities)
+		return self._entities
 
 	@property
 	def _group(self) -> zarr.Group:

@@ -448,3 +448,23 @@ def test_the_delta_follows_every_commit_until_a_repack(tmp_path, monkeypatch):
 	check({"sub-03"})
 	change(*[f"sub-{s:02d}" for s in range(1, 19)])  # more than PACK_MIN changed: repacked, no delta
 	check(set())
+
+
+def test_explain_says_how_a_query_was_answered_and_what_it_would_read(tmp_path):
+	store = str(tmp_path / "s")
+	repo = Repo.init(store)
+	for s in range(20):
+		repo.create_subject(f"sub-{s:02d}", {"age": s}).add_visit("ses-1").add_recording(_raw(s, n_ch=3), task="rest")
+	repo.commit("all")
+	reader = Repo.open(store)
+	found = reader.find(task="rest")
+	assert len(found) == 20 and [v.path for v in found] == found.paths  # find() is a QueryResult now
+	wide = found.explain()
+	assert (wide.subjects, wide.kept, wide.matches, wide.match_subjects) == (20, 20, 20, 20)
+	assert wide.sources["packed index"] == 20 and wide.rows_checked == 20
+	assert wide.kinds == {"recording": 20} and wide.chunks == 20 and wide.nbytes == 20 * 3 * 300 * 4
+	one = reader.query("participant.age == 3").explain()  # the summary rules out 19 subjects unread
+	assert (one.kept, one.sources["own index"], one.match_subjects) == (1, 1, 1)
+	none = reader.find(task="nothing").explain()
+	assert (none.kept, none.rows_checked, none.matches, none.chunks) == (0, 0, 0, 0)
+	assert "19 ruled out" in str(one) and "query" in str(none)
