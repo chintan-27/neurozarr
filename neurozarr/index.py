@@ -38,6 +38,10 @@ from .read import ArrayView, ExternalFileView, RecordingView, TableView, owns_it
 INDEX_GROUP = "_index"
 SUMMARY = "_summary"  # never a subject id: those start with "sub-"
 PACKED = "_packed"
+# the subjects changed since the packed index was written, packed the same way and rewritten
+# at every commit (an LSM tree's small level): a wide query reads two blobs, however many
+# subjects changed -- one per changed subject was 0.9 ms each (87 ms for 100)
+DELTA = "_delta"
 # a query keeping more subjects than this reads them from the packed index (one read)
 # instead of one index each; a store with no more subjects than this gets no packed index
 PACK_MIN = 16
@@ -298,6 +302,27 @@ class Table:
 		# column again for each one (719 lookups for a 14-row subject, half a commit)
 		columns = {name: self.values(name) for name in self.columns}
 		return [{name: column[i] for name, column in columns.items() if column[i] is not None} for i in range(self.n)]
+
+	def subject_spans(self) -> tuple[list[str], np.ndarray, np.ndarray]:
+		"""A packed index's subjects and the [start, stop) of each one's rows."""
+		if "subjects" in self.header:  # blobs packed before the spans were arrays
+			subjects = self.header["subjects"]
+			return (list(subjects), np.array([v["start"] for v in subjects.values()], dtype=np.int64),
+					np.array([v["stop"] for v in subjects.values()], dtype=np.int64))
+		return self.header["subject_ids"], self.buffer("subject_start"), self.buffer("subject_stop")
+
+	def packed_subjects(self) -> dict[str, dict[str, Any]]:
+		"""A packed index's subjects with their own index header and column types, decoded
+		on first use: only a subject's Slice (and a repack) needs them, not a query."""
+		if "subjects" in self.header:
+			return cast("dict[str, dict[str, Any]]", self.header["subjects"])
+		cached = self._cache.get("packed_subjects")
+		if cached is None:
+			info = json.loads(self.buffer("subject_info").tobytes())
+			ids, starts, stops = self.subject_spans()
+			cached = {sub: {"start": int(a), "stop": int(b), **info[sub]} for sub, a, b in zip(ids, starts, stops)}
+			self._cache["packed_subjects"] = cached
+		return cast("dict[str, dict[str, Any]]", cached)
 
 	def find(self, path: str) -> int | None:
 		"""Row of ``path`` by binary search -- rows are sorted by path."""
@@ -641,7 +666,7 @@ def pack(previous: "Table | None", stale: dict[str, "Table | None"]) -> bytes:
 	parts: list[tuple[Table, np.ndarray]] = []
 	headers: dict[str, dict[str, Any]] = {}
 	if previous is not None:
-		kept = {sub: info for sub, info in previous.header["subjects"].items() if sub not in stale}
+		kept = {sub: info for sub, info in previous.packed_subjects().items() if sub not in stale}
 		ranges = [np.arange(info["start"], info["stop"]) for info in kept.values()]
 		parts.append((previous, np.concatenate(ranges) if ranges else np.zeros(0, np.intp)))
 		headers.update({sub: {"header": info["header"], "types": info["types"]} for sub, info in kept.items()})
@@ -662,13 +687,20 @@ def pack(previous: "Table | None", stale: dict[str, "Table | None"]) -> bytes:
 			codes, dictionary = _merge_codes([(*_codes_in(t, name), rows) for t, rows in parts])
 			columns[name + _TEXT if "num" in kinds else name] = ("cat", codes[order], dictionary)
 	# each subject's rows are contiguous; their order is that of "<sub>/" prefixes
-	subjects: dict[str, Any] = {}
+	# The spans are arrays and the subjects' own headers a JSON buffer read only on demand:
+	# as one JSON header they were 1.5 of 1.8 MB, parsed by every query (23 ms of 2,500 subjects')
+	ids = sorted(headers, key=lambda sub: sub + "/")
+	starts, stops = [], []
 	at = 0
-	for sub in sorted(headers, key=lambda sub: sub + "/"):
+	for sub in ids:
 		stop = bisect.bisect_left(paths, sub + "0", lo=at)  # "/" < "0": past every "<sub>/..."
-		subjects[sub] = {"start": at, "stop": stop, **headers[sub]}
+		starts.append(at)
+		stops.append(stop)
 		at = stop
-	return _encode_columns(paths, columns, {"subjects": subjects}, None)
+	info = json.dumps({sub: headers[sub] for sub in ids}, separators=(",", ":")).encode()
+	return _encode_columns(paths, columns, {"subject_ids": ids}, {
+		"subject_start": np.array(starts, dtype=np.int64), "subject_stop": np.array(stops, dtype=np.int64),
+		"subject_info": np.frombuffer(info, dtype=np.uint8)})
 
 
 def _kind_in(table: "Table", name: str) -> str | None:
@@ -696,7 +728,7 @@ class Slice(Table):
 	header, same columns with the same types, sharing the packed buffers (no copy)."""
 
 	def __init__(self, packed: Table, sub_id: str):
-		info = packed.header["subjects"][sub_id]
+		info = packed.packed_subjects()[sub_id]
 		start, stop = info["start"], info["stop"]
 		spec = packed.header["columns"]
 		columns = {name: spec[name + _TEXT] if kind == "cat" and name + _TEXT in spec else spec[name]
@@ -707,6 +739,21 @@ class Slice(Table):
 
 	def _array(self, entry: dict[str, Any]) -> np.ndarray:
 		return self._packed._array(entry)[self._range]
+
+
+def row_subjects(packed: Table, summary: "Summary") -> np.ndarray:
+	"""For each row of a packed index, the summary row of its subject (-1: not in the
+	summary). Cached on the summary, per packed index."""
+	key = ("row_subjects", summary.table.header.get("packed", {}).get("digest"), id(packed))
+	cached = summary.table._cache.get(key)
+	if cached is None:
+		cached = np.full(packed.n, -1, dtype=np.intp)
+		for sub, start, stop in zip(*packed.subject_spans()):
+			i = summary.table.find(sub)
+			if i is not None:
+				cached[start:stop] = i
+		summary.table._cache[key] = cached
+	return cast(np.ndarray, cached)
 
 
 @dataclass

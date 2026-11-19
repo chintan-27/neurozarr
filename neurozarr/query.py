@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from .errors import ValidationError
-from .index import Summary, Table, _text
+from .index import _TEXT, Summary, Table, _text
 
 if TYPE_CHECKING:
 	import pandas as pd
@@ -200,31 +200,41 @@ def _cmp_mask(table: Table, column: str, op: str, value: Any) -> np.ndarray:
 	return present & (codes >= bisect.bisect_left(dictionary, cut))
 
 
-def mask(expr: Expr | None, table: Table, subject: dict[str, Any] | None = None) -> np.ndarray:
-	"""Which rows of ``table`` match. ``subject`` holds the subject-level values
-	(``participant.*``) that every row of a subject index shares."""
+def mask(expr: Expr | None, table: Table, subject: dict[str, Any] | None = None,
+		 participant: "Callable[[Cmp | Exists], np.ndarray] | None" = None) -> np.ndarray:
+	"""Which rows of ``table`` match. Subject-level values (``participant.*``) come from
+	``subject`` (one subject's index: the same for every row) or ``participant`` (the packed
+	index: a row mask per comparison)."""
 	n = table.n
 	if expr is None:
 		return np.ones(n, dtype=bool)
 	if isinstance(expr, And):
 		out = np.ones(n, dtype=bool)
 		for part in expr.parts:
-			out &= mask(part, table, subject)
+			out &= mask(part, table, subject, participant)
 		return out
 	if isinstance(expr, Or):
 		out = np.zeros(n, dtype=bool)
 		for part in expr.parts:
-			out |= mask(part, table, subject)
+			out |= mask(part, table, subject, participant)
 		return out
 	if isinstance(expr, Not):
-		return ~mask(expr.part, table, subject)
-	if subject is not None and expr.column.startswith("participant."):
-		return np.full(n, _scalar_match(expr, subject.get(expr.column)))
-	if isinstance(expr, Exists):
-		if table.kind_of(expr.column) == "num":
-			return ~np.isnan(table.num(expr.column))
-		return table.codes(expr.column)[0] >= 0
-	return _cmp_mask(table, expr.column, expr.op, expr.value)
+		return ~mask(expr.part, table, subject, participant)
+	if expr.column.startswith("participant."):
+		if subject is not None:
+			return np.full(n, _scalar_match(expr, subject.get(expr.column)))
+		if participant is not None:
+			return participant(expr)
+	# the packed index stores a column that is numeric in some subjects and text in others
+	# both ways: each row has a value in at most one half, compared as its subject had it
+	halves = [expr.column, expr.column + _TEXT] if expr.column + _TEXT in table.header["columns"] else [expr.column]
+	out = np.zeros(n, dtype=bool)
+	for column in halves:
+		if isinstance(expr, Exists):
+			out |= ~np.isnan(table.num(column)) if table.kind_of(column) == "num" else table.codes(column)[0] >= 0
+		else:
+			out |= _cmp_mask(table, column, expr.op, expr.value)
+	return out
 
 
 def _scalar_match(expr: "Cmp | Exists", value: Any) -> bool:
@@ -320,40 +330,50 @@ class QueryResult:
 
 	``len()``, ``paths`` and ``df`` come straight from the index -- nothing is opened;
 	iterating (or indexing) yields the usual lazy views, opened one by one.
+
+	Each part of the result is ``(table, rows, sub, participant)``: rows of one subject's
+	index (``sub`` its id, ``participant`` its participant values), or of the packed index
+	(``sub`` None: each row's subject is its path's first segment; ``participant`` the
+	summary and, per packed row, the summary row of its subject).
 	"""
 
-	def __init__(self, hits: list[tuple[str, Table, np.ndarray, dict[str, Any]]],
+	def __init__(self, parts: "list[tuple[Table, np.ndarray, str | None, Any]]",
 				 view_of: "Callable[[str, str, str], Any]"):
-		self._hits = hits
+		self._parts = parts
 		self._view_of = view_of
 
 	def __len__(self) -> int:
-		return sum(len(rows) for _, _, rows, _ in self._hits)
+		return sum(len(rows) for _, rows, _, _ in self._parts)
 
 	def __repr__(self) -> str:
-		return f"<QueryResult {len(self)} item(s) in {len(self._hits)} subject(s)>"
-
-	def _entries(self) -> "Iterator[tuple[str, Table, int]]":
-		for sub, table, rows, _ in self._hits:
-			for i in rows:
-				yield sub, table, int(i)
+		subjects: set[str] = set()
+		for table, rows, sub, _ in self._parts:
+			subjects.update([sub] if sub is not None else (table.paths[i].split("/", 1)[0] for i in rows))
+		return f"<QueryResult {len(self)} item(s) in {len(subjects)} subject(s)>"
 
 	@property
 	def paths(self) -> list[str]:
-		return [table.header["paths"][i] for _, table, i in self._entries()]
+		out: list[str] = []
+		for table, rows, _, _ in self._parts:
+			paths = table.paths
+			out.extend(paths[i] for i in rows)
+		return out
 
 	def __iter__(self) -> "Iterator[Any]":
-		for sub, table, rows, _ in self._hits:
-			paths = table.header["paths"]
-			for i, kind in zip(rows, table.values("kind", rows)):  # kinds decoded once per subject
-				yield self._view_of(sub, paths[i], kind)
+		for table, rows, sub, _ in self._parts:
+			paths = table.paths
+			for i, kind in zip(rows, table.values("kind", rows)):  # kinds decoded once per part
+				path = paths[i]
+				yield self._view_of(sub if sub is not None else path.split("/", 1)[0], path, kind)
 
 	def __getitem__(self, position: int) -> Any:
 		left = position % len(self) if len(self) else position
-		for sub, table, rows, _ in self._hits:
+		for table, rows, sub, _ in self._parts:
 			if left < len(rows):
 				i = rows[left]
-				return self._view_of(sub, table.header["paths"][i], table.values("kind", np.array([i]))[0])
+				path = table.paths[i]
+				return self._view_of(sub if sub is not None else path.split("/", 1)[0], path,
+									 table.values("kind", np.array([i]))[0])
 			left -= len(rows)
 		raise IndexError(position)
 
@@ -363,11 +383,23 @@ class QueryResult:
 		``meta.*`` and the subject's ``participant.*`` columns."""
 		import pandas as pd
 		frames = []
-		for sub, table, rows, subject in self._hits:
-			data = {name: table.values(name, rows) for name in table.columns}
-			for name, value in subject.items():
-				if name.startswith("participant."):
-					data[name] = [value] * len(rows)
+		for table, rows, sub, participant in self._parts:
+			data = {}
+			for name in table.columns:
+				if name.endswith(_TEXT):
+					continue
+				data[name] = table.values(name, rows)
+				if name + _TEXT in table.header["columns"]:  # a packed column held both ways
+					data[name] = [t if v is None else v for v, t in zip(data[name], table.values(name + _TEXT, rows))]
+			if sub is not None:
+				for name, value in participant.items():
+					if name.startswith("participant."):
+						data[name] = [value] * len(rows)
+			else:
+				summary, row_subject = participant
+				for name in summary.table.columns:
+					if name.startswith("participant."):
+						data[name] = summary.table.values(name, row_subject[rows])
 			frames.append(pd.DataFrame(data))
 		if not frames:
 			return pd.DataFrame(columns=["path", "kind"])

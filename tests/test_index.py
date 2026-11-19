@@ -286,13 +286,25 @@ def test_packed_index_gives_each_subject_its_own_rows():
 	packed = Table.decode(pack(packed, changed))
 	tables.update({k: v for k, v in changed.items() if v is not None})
 	del tables["sub-2"]
-	assert set(packed.header["subjects"]) == set(tables)
+	assert set(packed.packed_subjects()) == set(tables)
 	for text in ["meta.x > 2", "meta.x == 'n/a'", "task == 'a' and sfreq >= 250", "exists(meta.x)", None]:
 		expr = parse(text)
 		for sub, table in tables.items():
 			piece = Slice(packed, sub)
 			assert piece.rows() == table.rows(), sub
 			assert list(mask(expr, piece)) == list(mask(expr, table)), (text, sub)
+
+	# a blob packed before the spans became arrays (all of it in the JSON header) reads the same
+	import json, struct
+	from neurozarr.index import _MAGIC
+	header = {k: v for k, v in packed.header.items() if k != "subject_ids"}
+	header["buffers"] = {k: v for k, v in header["buffers"].items() if not k.startswith("subject_")}
+	header["subjects"] = packed.packed_subjects()
+	head = json.dumps(header).encode()
+	old = Table.decode(_MAGIC + struct.pack("<Q", len(head)) + head + bytes(packed._body))
+	assert [list(x) for x in old.subject_spans()] == [list(x) for x in packed.subject_spans()]
+	for sub in tables:
+		assert Slice(old, sub).rows() == Slice(packed, sub).rows()
 
 
 def test_wide_queries_read_the_packed_index(tmp_path, tiny_bids, monkeypatch):
@@ -321,7 +333,7 @@ def test_wide_queries_read_the_packed_index(tmp_path, tiny_bids, monkeypatch):
 	writer.subject("sub-02").visit("ses-1").add_recording(_raw(4), task="later")
 	writer.commit("one more")
 	fetched, frame = reads(repo.target)
-	assert fetched == ["_packed", "_summary", "sub-02"]
+	assert fetched == ["_delta", "_packed", "_summary"]  # the changed subject comes from the delta
 	assert "sub-02/ses-1/ieeg/task-later" in list(frame["path"])
 	monkeypatch.setattr(nzindex, "PACK_MIN", 10**6)
 	assert frame.equals(Repo.open(repo.target).query().df)  # same answer without the packed index
@@ -343,3 +355,96 @@ def test_revert_of_a_replaced_recording_keeps_the_index_exact(tmp_path, tiny_bid
 	repo.revert(edited)
 	assert path in repo.query(kind="recording").paths
 	_rows_now(repo)  # every subject's stored index equals a fresh walk of its tree
+
+
+def test_one_pass_over_the_packed_index_answers_as_each_subject_would(tmp_path, monkeypatch):
+	"""The packed index is masked in one pass over every row; the answer must equal the
+	per-subject one -- with a column numeric in some subjects and text in others,
+	participant values of both kinds, a subject changed since packing, and staged changes."""
+	import neurozarr.index as nzindex
+	store = str(tmp_path / "s")
+	repo = Repo.init(store)
+	for s in range(20):
+		sub = repo.create_subject(f"sub-{s:02d}", {"age": 5 + s, "group": "a" if s % 3 else "b",
+												   "score": s if s % 4 else f"x{s}"})
+		visit = sub.add_visit("ses-1")
+		for task in ("rest", "go") if s % 2 else ("rest",):
+			gain = s / 2 if s % 5 else f"g{s}"  # numeric in most subjects, text in some
+			visit.add_recording(_raw(s, sfreq=100.0 + 50 * (s % 3)), {"gain": gain, "site": "S" + str(s % 4)},
+								task=task)
+	repo.commit("all")
+	repo = Repo.open(store, mode="a")  # one subject changes after packing: read from its own index
+	repo.subject("sub-07").visit("ses-1").add_recording(_raw(99), {"gain": "late"}, task="extra")
+	repo.commit("one more")
+	writer = Repo.open(store, mode="a")  # and one staged change, seen with include_staged
+	writer.subject("sub-11").visit("ses-1").add_recording(_raw(98), {"gain": 3.5}, task="staged")
+
+	queries = [
+		dict(), dict(kind="recording"), dict(task="rest"), dict(expression="sfreq >= 150"),
+		dict(expression="meta.gain > 2"), dict(expression="meta.gain == 'g10'"), dict(expression="meta.gain < 'h'"),
+		dict(expression="exists(meta.gain) and not meta.gain in (1.5, 'g5')"),
+		dict(expression="participant.age < 12 or participant.group == 'b'"),
+		dict(expression="participant.score >= 8"), dict(expression="participant.score == 'x4'"),
+		dict(expression="task != 'rest' and meta.site in ('S1', 'S3')"),
+		dict(expression="sub == 'sub-07'"), dict(expression="meta.missing == 1"),
+	]
+	for staged in (False, True):
+		reader = writer if staged else Repo.open(store)
+		for q in queries:
+			monkeypatch.setattr(nzindex, "PACK_MIN", 1)
+			one_pass = reader.query(include_staged=staged, **q)
+			paths, frame = one_pass.paths, one_pass.df
+			if not q:  # a wide query: from the packed index, sub-07 (changed since packing) from its delta
+				assert set(reader._summary().table.header["packed"]["delta"]["subjects"]) == {"sub-07"}
+				assert len({id(table) for table, _, _, _ in one_pass._parts}) == (3 if staged else 2)
+			monkeypatch.setattr(nzindex, "PACK_MIN", 10**6)
+			each = reader.query(include_staged=staged, **q)
+			assert paths == each.paths, q
+			assert [v.path for v in one_pass] == paths
+			assert frame.astype(object).where(frame.notna(), None).equals(
+				each.df.astype(object).where(each.df.notna(), None).reindex(columns=frame.columns)), q
+	assert "sub-11/ses-1/ieeg/task-staged" in writer.query(include_staged=True).paths
+
+
+def test_the_delta_follows_every_commit_until_a_repack(tmp_path, monkeypatch):
+	"""Subjects changed since the packed index was written live in the delta: joining it,
+	changing again, being removed -- each commit's answer equals the per-subject one, and
+	inspect_store finds the delta consistent. Enough changes repack and empty it."""
+	import neurozarr.index as nzindex
+	from neurozarr.validate import inspect_store
+	store = str(tmp_path / "s")
+	repo = Repo.init(store)
+	for s in range(20):
+		repo.create_subject(f"sub-{s:02d}", {"age": s}).add_visit("ses-1").add_recording(_raw(s), task="rest")
+	repo.commit("all")
+
+	def check(expected_delta):
+		reader = Repo.open(store)
+		info = reader._summary().table.header["packed"]
+		assert set((info.get("delta") or {}).get("subjects", {})) == expected_delta
+		for q in (dict(), dict(task="later"), dict(expression="participant.age > 10")):
+			monkeypatch.setattr(nzindex, "PACK_MIN", 1)
+			one_pass = reader.query(**q).paths
+			monkeypatch.setattr(nzindex, "PACK_MIN", 10**6)
+			assert one_pass == Repo.open(store).query(**q).paths, q
+			monkeypatch.setattr(nzindex, "PACK_MIN", 16)
+		assert not [i for i in inspect_store(store).issues if "packed" in i.code]
+
+	def change(*subs, task="later"):
+		writer = Repo.open(store, mode="a")
+		for sub in subs:
+			writer.subject(sub).visit("ses-1").add_recording(_raw(len(sub)), task=task, existing="replace")
+		writer.commit(f"change {subs}")
+
+	change("sub-03")
+	check({"sub-03"})
+	change("sub-05")
+	check({"sub-03", "sub-05"})
+	change("sub-03", task="again")  # changed again: its delta entry is replaced
+	check({"sub-03", "sub-05"})
+	writer = Repo.open(store, mode="a")
+	writer.rm("sub-05", recursive=True)
+	writer.commit("drop sub-05")
+	check({"sub-03"})
+	change(*[f"sub-{s:02d}" for s in range(1, 19)])  # more than PACK_MIN changed: repacked, no delta
+	check(set())

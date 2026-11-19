@@ -3,7 +3,8 @@ from dataclasses import replace
 from importlib.metadata import PackageNotFoundError, version as package_version
 from pathlib import Path
 from urllib.parse import urlparse
-from typing import Any, Iterator, Literal, cast
+from typing import TYPE_CHECKING, Any, Iterator, Literal, cast
+import bisect
 import datetime
 import logging
 import os
@@ -17,11 +18,11 @@ from types import SimpleNamespace
 import pickle
 
 import icechunk
-import mne  # type: ignore[import-untyped]  # mne ships no type information
 import numpy as np
 import pandas as pd
 import zarr
 
+from .constraints import DATASET_REPO
 from .entities import Entities
 from .errors import MergeConflictError, SchemaVersionError, StoreIntegrityError, WriteConflictError
 from .items import Array, Attrs, ExternalFile, Recording, Reader, Table
@@ -29,11 +30,14 @@ from .log import log_progress, logger, set_verbosity
 from .read import ArrayView, ExternalFileView, RecordingView, TableView, WriteBack, views_in
 from .schema import MANIFEST_ATTR, SCHEMA_VERSION, StoreManifest, utc_now
 from .storage import StorageTarget, storage_from
-from . import index as nzindex, state, util
+from . import direct, index as nzindex, state, util
 from .entities import parse_entities
-from .query import QueryResult, mask as query_mask, parse as parse_query, prune as prune_query, subject_values
+from .query import QueryResult, _scalar_match, mask as query_mask, parse as parse_query, prune as prune_query, subject_values
 from .codecs import CodecPlan
 from .writer import CodecConfig, ExistingPolicy, Writer, _clashes, _copy_node, copy_chunks, landed_fork
+
+if TYPE_CHECKING:  # mne (and matplotlib/scipy under it) costs ~1 s to import: only where used
+	import mne  # type: ignore[import-untyped]  # mne ships no type information
 
 
 # "Nothing has been committed here yet" is signalled by four different exception
@@ -46,6 +50,11 @@ _NO_COMMITTED_ROOT = (
 	icechunk.RepositoryNotFoundError,
 	zarr.errors.GroupNotFoundError,
 )
+
+
+def _is_raw(payload: Any) -> bool:
+	import mne
+	return isinstance(payload, mne.io.BaseRaw)
 
 
 def _reader_for_source(source: Any, name: str | None, options: dict[str, Any]) -> Reader:
@@ -191,6 +200,7 @@ class Repo:
 		self._manifest_cache: dict[str | None, StoreManifest | None] = {}
 		self._root_cache: dict[tuple[str, str | None], zarr.Group] = {}
 		self._summary_cache: dict[str | None, nzindex.Summary | None] = {}
+		self._snapshot_cache: dict[str | None, str | None] = {}  # version -> _dataset snapshot read directly
 		self._seen_tip: str | None = None  # the branch tip the cached reads came from
 		self._write_back_cache: WriteBack | None = None
 		# indexes are immutable per digest, so a local disk copy never goes stale; worth
@@ -421,6 +431,7 @@ class Repo:
 		_fetch_dataset_root directly instead of clearing around them."""
 		self._manifest_cache.clear()
 		self._root_cache.clear()
+		self._snapshot_cache.clear()
 		self._summary_cache.clear()
 
 	def _fetch_dataset_root(self, version: str | None = None) -> zarr.Group:
@@ -435,6 +446,38 @@ class Repo:
 		# for v2 metadata too -- extra store requests on every open (1.7 vs 0.7 ms each)
 		return zarr.open_group(store=session.store, mode="r", zarr_format=3)
 
+	def _direct_dataset(self, version: str | None, fresh: bool = False) -> "tuple[Path, str] | None":
+		"""The local ``_dataset`` repository and the snapshot ``version`` names, for reading
+		its files directly (direct.py) -- or None: not local, or not readable that way."""
+		repo_dir = direct.local_repo(self.target, DATASET_REPO)
+		if repo_dir is None:
+			return None
+		if fresh or version not in self._snapshot_cache:
+			try:
+				snapshot: str | None = direct.branch_tip(repo_dir, self._branch) if version is None \
+					else self.resolve(version)
+			except (direct.Unsupported, ValueError, icechunk.IcechunkError):
+				snapshot = None
+			if fresh:
+				return None if snapshot is None else (repo_dir, snapshot)
+			self._snapshot_cache[version] = snapshot
+		snapshot = self._snapshot_cache[version]
+		return None if snapshot is None else (repo_dir, snapshot)
+
+	def _dataset_attrs(self, version: str | None, fresh: bool = False) -> dict[str, Any] | None:
+		"""The ``_dataset`` root's attributes (None: nothing committed yet)."""
+		found = self._direct_dataset(version, fresh)
+		if found is not None:
+			try:
+				return direct.node_attrs(*found, "/")
+			except direct.Unsupported as exc:
+				logger.debug("reading the dataset root through Icechunk: %s", exc)
+		try:
+			root = self._fetch_dataset_root(version) if fresh else self._dataset_root(version)
+		except _NO_COMMITTED_ROOT:
+			return None
+		return root.attrs.asdict()
+
 	def _dataset_root(self, version: str | None = None) -> zarr.Group:
 		key = ("_dataset", version)
 		if key not in self._root_cache:
@@ -444,10 +487,8 @@ class Repo:
 	def _fetch_manifest(self, version: str | None = None) -> StoreManifest | None:
 		if not self._repo_exists("_dataset"):
 			return None
-		try:
-			value = self._fetch_dataset_root(version).attrs.asdict().get(MANIFEST_ATTR)
-		except _NO_COMMITTED_ROOT:
-			return None
+		attrs = self._dataset_attrs(version, fresh=True)
+		value = None if attrs is None else attrs.get(MANIFEST_ATTR)
 		if value is None:
 			return None
 		try:
@@ -825,9 +866,17 @@ class Repo:
 
 	def _root_at(self, sub_id: str, snapshot: str) -> zarr.Group:
 		session = self._icechunk_repo(sub_id).readonly_session(snapshot_id=snapshot)
-		return zarr.open_group(store=session.store, mode="r", zarr_format=3)
+		store = session.store  # a new object on each access: tag the one zarr gets
+		direct.register(store, self.target, sub_id)
+		return zarr.open_group(store=store, mode="r", zarr_format=3)
 
 	def _blob(self, name: str, version: str | None = None, fresh: bool = False) -> bytes | None:
+		found = self._direct_dataset(version, fresh)
+		if found is not None:
+			try:
+				return direct.blob(*found, f"/{nzindex.INDEX_GROUP}/{name}")
+			except direct.Unsupported as exc:
+				logger.debug("reading index %s through Icechunk: %s", name, exc)
 		try:
 			root = self._fetch_dataset_root(version) if fresh else self._dataset_root(version)
 			node = root[f"{nzindex.INDEX_GROUP}/{name}"]
@@ -865,17 +914,20 @@ class Repo:
 			table = nzindex.CACHE.put(key, nzindex.Table.decode(blob))
 		return table
 
-	def _packed(self, version: str | None) -> "nzindex.Table | None":
-		"""The packed index of this version, if it has one (cached by digest)."""
+	def _packed(self, version: str | None, delta: bool = False) -> "nzindex.Table | None":
+		"""The packed index of this version (or its delta: the subjects changed since it was
+		packed), if it has one (cached by digest)."""
 		summary = self._summary(version)
 		info = summary.table.header.get("packed") if summary is not None else None
+		if info is not None and delta:
+			info = info.get("delta")
 		if info is None:
 			return None
 		table = nzindex.CACHE.get(info["digest"])
 		if table is None:
 			blob = nzindex.disk_get(info["digest"]) if self.index_cache else None
 			if blob is None:
-				blob = self._blob(nzindex.PACKED, version)
+				blob = self._blob(nzindex.DELTA if delta else nzindex.PACKED, version)
 				if blob is None:
 					return None
 				if self.index_cache:
@@ -956,7 +1008,9 @@ class Repo:
 		packed_digests = info["subjects"] if info else {}
 		stale = {sub for sub, d in digests.items() if packed_digests.get(sub) != d} | (packed_digests.keys() - digests.keys())
 		if len(digests) <= nzindex.PACK_MIN or (info and len(stale) <= max(nzindex.PACK_MIN, nzindex.PACK_STALE * len(digests))):
-			return info if info and len(digests) > nzindex.PACK_MIN else None
+			if not (info and len(digests) > nzindex.PACK_MIN):
+				return None
+			return self._redelta(writer, info, stale, digests, updates)
 		old = self._blob(nzindex.PACKED, fresh=True) if info else None
 		tables: dict[str, nzindex.Table | None] = {}
 		for sub in stale:
@@ -965,6 +1019,25 @@ class Repo:
 		packed_blob = nzindex.pack(None if old is None else nzindex.Table.decode(old), tables)
 		writer.put_blob(f"{nzindex.INDEX_GROUP}/{nzindex.PACKED}", packed_blob)
 		return {"digest": nzindex.digest(packed_blob), "subjects": digests}
+
+	def _redelta(self, writer: Writer, info: dict[str, Any], stale: set[str], digests: dict[str, str],
+				 updates: dict[str, bytes | None]) -> dict[str, Any]:
+		"""The packed index stays; the subjects changed since it was written are packed into
+		the delta, rewritten from the previous delta plus this commit's changes."""
+		live = {sub for sub in stale if sub in digests}
+		packed = {k: v for k, v in info.items() if k != "delta"}
+		if not live:
+			return packed
+		old_info = info.get("delta")
+		old = self._blob(nzindex.DELTA, fresh=True) if old_info else None
+		have = set(old_info["subjects"]) if old_info and old is not None else set()
+		tables: dict[str, nzindex.Table | None] = {}
+		for sub in (have - live) | (live - have) | (live & updates.keys()):  # leaving, joining, changed again
+			blob = updates.get(sub) if sub in updates else (self._blob(sub, fresh=True) if sub in live else None)
+			tables[sub] = None if blob is None else nzindex.Table.decode(blob)
+		delta_blob = nzindex.pack(None if old is None else nzindex.Table.decode(old), tables)
+		writer.put_blob(f"{nzindex.INDEX_GROUP}/{nzindex.DELTA}", delta_blob)
+		return {**packed, "delta": {"digest": nzindex.digest(delta_blob), "subjects": {s: digests[s] for s in live}}}
 
 	def _publish_subject_snapshots(self, touched: dict[str, str], message: str,
 								   indexes: dict[str, bytes | None] | None = None) -> str | None:
@@ -1189,7 +1262,9 @@ class Repo:
 			session = repo.readonly_session(tag=version) if version and version in repo.list_tags() \
 				else repo.readonly_session(snapshot_id=version) if version \
 				else repo.readonly_session("main")
-		return zarr.open_group(store=session.store, mode="r", zarr_format=3)
+		store = session.store  # a new object on each access: tag the one zarr gets
+		direct.register(store, self.target, sub_id)
+		return zarr.open_group(store=store, mode="r", zarr_format=3)
 
 	def subjects(self, version: str | None = None) -> list[str]:
 		"""List the subjects in the store (at ``version``: any version name).
@@ -1337,37 +1412,77 @@ class Repo:
 		participant_columns = [c for c in (summary.table.columns if summary else []) if c.startswith("participant.")]
 		wanted = set(participant_columns)  # the result's df carries them all
 		gone = self._removed_subjects if include_staged and version is None else set()
-		hits: list[tuple[str, Any, Any, dict[str, Any]]] = []
 		tables: dict[str, tuple[Any, dict[str, Any]]] = {}
+		big: "tuple[Any, np.ndarray, None, Any] | None" = None  # rows of the packed index
+		small: list[tuple[str, tuple[Any, np.ndarray, str | None, Any]]] = []  # one subject each
 		if summary is not None:
 			picked = [summary.subjects[i] for i in np.nonzero(prune_query(expr, summary))[0]]
-			packed = self._packed(version) if len(picked) > nzindex.PACK_MIN else None
-			in_pack: set[str] = set()
-			if packed is not None:  # wide query: one read, plus the subjects changed since it was packed
-				packed_digests = summary.table.header["packed"]["subjects"]
+			taken: set[str] = set()
+			if len(picked) > nzindex.PACK_MIN:  # wide query: one pass over the packed index and its delta
 				digests = dict(zip(summary.subjects, summary.table.values("digest")))
-				in_pack = {s for s in picked if packed_digests.get(s) == digests[s]}
-			self._prefetch([s for s in picked if s not in staged and s not in in_pack], version)
-			for sub_id in picked:
-				if sub_id in gone or sub_id in staged:
-					continue
-				# ponytail: the packed index is still masked one subject slice at a time (per-subject
-				# participant values); one vectorized pass over all rows if wide queries need it
-				table = nzindex.Slice(cast(nzindex.Table, packed), sub_id) if sub_id in in_pack \
-					else self._subject_table(sub_id, version)
+				per_subject: dict[Any, np.ndarray] = {}
+
+				def participant_of(e: Any) -> np.ndarray:
+					# per subject with the same rules as one subject's index (subject_values +
+					# _scalar_match); the caller spreads it to each subject's rows
+					if e not in per_subject:
+						per_subject[e] = np.array([_scalar_match(e, v) for v in summary.table.values(e.column)] + [False])
+					return per_subject[e]
+				info = summary.table.header.get("packed") or {}
+				for delta in (False, True):
+					where = (info.get("delta") or {}) if delta else info
+					packed = self._packed(version, delta) if where else None
+					if packed is None:
+						continue
+					current = {s for s in picked if where["subjects"].get(s) == digests[s]
+							   and s not in gone and s not in staged and s not in taken}
+					taken |= current
+					row_subject = nzindex.row_subjects(packed, summary)
+					use = np.zeros(summary.table.n + 1, dtype=bool)  # the extra last slot: rows of no subject (-1)
+					use[[cast(int, summary.table.find(s)) for s in current]] = True
+					def participant(e: Any, rs: np.ndarray = row_subject) -> np.ndarray:
+						return participant_of(e)[rs]
+					rows = np.nonzero(use[row_subject] & query_mask(expr, packed, participant=participant))[0]
+					if not delta:
+						big = (packed, rows, None, (summary, row_subject))
+						continue
+					for sub_id, start, stop in zip(*packed.subject_spans()):  # the delta: a few subjects, one part each
+						if sub_id in current:
+							lo, hi = np.searchsorted(rows, [start, stop])
+							if hi > lo:
+								small.append((sub_id, (packed, rows[lo:hi], None, (summary, row_subject))))
+			rest = [s for s in picked if s not in taken and s not in staged and s not in gone]
+			self._prefetch(rest, version)
+			for sub_id in rest:
+				table = self._subject_table(sub_id, version)
 				if table is not None:
 					tables[sub_id] = (table, subject_values(summary, summary.table.find(sub_id) or 0, wanted))
 		for sub_id, table in staged.items():  # the delta: evaluated whatever the summary says
 			if sub_id not in gone:
 				tables[sub_id] = (table, {f"participant.{k}": v for k, v in table.header["attrs"].items()})
-		for sub_id in sorted(tables):
+		for sub_id in tables:
 			table, subject = tables[sub_id]
 			rows = np.nonzero(query_mask(expr, table, subject))[0]
 			if rows.size:
-				hits.append((sub_id, table, rows, subject))
+				small.append((sub_id, (table, rows, sub_id, subject)))
+		small.sort(key=lambda entry: entry[0])
+		parts: list[tuple[Any, np.ndarray, str | None, Any]] = []
+		if big is None:
+			parts = [part for _, part in small]
+		else:  # interleave, in path order: the packed rows are sorted by path, each subject contiguous
+			packed_table, packed_rows, _, context = big
+			at = 0
+			for sub_id, part in small:
+				cut = int(np.searchsorted(packed_rows, bisect.bisect_left(packed_table.paths, sub_id + "/")))
+				if cut > at:
+					parts.append((packed_table, packed_rows[at:cut], None, context))
+				parts.append(part)
+				at = max(at, cut)
+			if at < len(packed_rows):
+				parts.append((packed_table, packed_rows[at:], None, context))
 		roots = {sub_id: self._writers[sub_id].root for sub_id in staged}
-		return QueryResult(hits, lambda sub_id, path, item_kind: self._view(sub_id, path, item_kind, version,
-																				 roots.get(sub_id)))
+		return QueryResult(parts, lambda sub_id, path, item_kind: self._view(sub_id, path, item_kind, version,
+																				  roots.get(sub_id)))
 
 	def _staged_tables(self) -> dict[str, Any]:
 		"""Subject indexes with this Repo's staged changes applied -- what commit would publish."""
@@ -2113,10 +2228,10 @@ class _ItemHost:
 				  existing: ExistingPolicy | str = ExistingPolicy.ERROR, **entities: Any) -> None:
 		e = Entities(self.sub_id, self._ses_id(), datatype, entities)
 		item: Recording | Table
-		if isinstance(payload, mne.io.BaseRaw):
-			item = Recording(e, payload, meta or {}, prefix)
-		elif isinstance(payload, pd.DataFrame):
+		if isinstance(payload, pd.DataFrame):
 			item = Table(e, "table", payload, meta or {}, prefix)
+		elif _is_raw(payload):
+			item = Recording(e, payload, meta or {}, prefix)
 		else:
 			raise TypeError(f"unsupported recording/table payload type {type(payload)!r}")
 		self._repo._dispatch(item, ExistingPolicy(existing))
