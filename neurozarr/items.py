@@ -7,14 +7,16 @@ output structure can't drift no matter what the source looks like."""
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterator, Protocol
+from typing import TYPE_CHECKING, Any, Iterator, Protocol
 
-import mne  # type: ignore[import-untyped]  # mne ships no type information
 import numpy as np
 import pandas as pd
 
 from .entities import Entities
 from .constraints import validate_metadata, validate_segment
+
+if TYPE_CHECKING:  # mne (and matplotlib/scipy under it) costs ~1 s to import: only where used
+	import mne  # type: ignore[import-untyped]  # mne ships no type information
 
 
 def _validate_prefix(prefix: tuple[str, ...]) -> None:
@@ -40,6 +42,7 @@ class Recording:
 	def __post_init__(self) -> None:
 		_validate_prefix(self.prefix)
 		validate_metadata(self.meta, "recording metadata")
+		import mne
 		if not isinstance(self.raw, mne.io.BaseRaw):
 			raise TypeError(f"Recording.raw must be an mne BaseRaw, got {type(self.raw)!r}")
 		if len(self.raw.ch_names) != int(self.raw.info["nchan"]):

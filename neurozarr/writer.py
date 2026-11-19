@@ -4,10 +4,9 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, Iterator, cast
+from typing import TYPE_CHECKING, Any, Iterator, cast
 
 import icechunk
-import mne  # type: ignore[import-untyped]  # mne ships no type information
 import numpy as np
 import pandas as pd
 import zarr
@@ -18,6 +17,9 @@ from .codecs import CodecPlan
 from .constraints import validate_segment
 from .entities import Entities
 from .errors import ValidationError, WriteConflictError
+
+if TYPE_CHECKING:  # mne (and matplotlib/scipy under it) costs ~1 s to import: only where used
+	import mne  # type: ignore[import-untyped]  # mne ships no type information
 from .items import Array, Attrs, ExternalFile, Item, Recording, Table
 from .log import log_mem, log_progress, record_write
 

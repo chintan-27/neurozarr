@@ -20,6 +20,7 @@ requirement on the input.
 """
 
 from importlib.metadata import PackageNotFoundError, version
+from typing import TYPE_CHECKING, Any
 
 import icechunk
 
@@ -32,14 +33,8 @@ from .errors import (
 from .items import Array, Attrs, ExternalFile, Reader, Recording, Table
 from .log import set_verbosity
 from .read import ArrayView, ExternalFileView, RecordingView, TableView
-from .readers import (
-	BidsReader, ManifestReader, UnclaimedPolicy, available_readers, open_reader,
-	reader_for, register_format, register_reader, registered_formats,
-)
 from .repo import Repo, Subject, Visit
 from .storage import StorageFactory, StorageTarget, storage_from
-from .validate import inspect_source, inspect_store, validate_source
-from .verify import export_bids, verify
 from .writer import CodecConfig, ExistingPolicy, Writer
 
 # Icechunk's own Rust-side warnings (e.g. "LocalFileSystem storage is not safe
@@ -48,6 +43,33 @@ from .writer import CodecConfig, ExistingPolicy, Writer
 # concurrent-commit case it's warning about doesn't happen here. Silenced once,
 # at import time, so using neurozarr never requires knowing icechunk exists.
 icechunk.set_logs_filter("error")
+
+# The readers (mne, and matplotlib/scipy under it: ~1 s), validation and export load on
+# first use: reading and searching a store needs none of them.
+_LAZY = {
+	**dict.fromkeys(("BidsReader", "ManifestReader", "UnclaimedPolicy", "available_readers", "open_reader",
+					 "reader_for", "register_format", "register_reader", "registered_formats"), "readers"),
+	**dict.fromkeys(("inspect_source", "inspect_store", "validate_source"), "validate"),
+	**dict.fromkeys(("export_bids", "verify"), "verify"),
+}
+
+
+def __getattr__(name: str) -> Any:
+	if name in _LAZY:
+		from importlib import import_module
+		value = getattr(import_module(f".{_LAZY[name]}", __name__), name)
+		globals()[name] = value
+		return value
+	raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+if TYPE_CHECKING:
+	from .readers import (
+		BidsReader, ManifestReader, UnclaimedPolicy, available_readers, open_reader,
+		reader_for, register_format, register_reader, registered_formats,
+	)
+	from .validate import inspect_source, inspect_store, validate_source
+	from .verify import export_bids, verify
 
 try:
 	__version__ = version("neurozarr")
