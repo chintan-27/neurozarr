@@ -281,9 +281,9 @@ def test_packed_index_gives_each_subject_its_own_rows():
 										  "attrs": {}, "session_attrs": {}}))
 
 	tables = {sub: subject(sub) for sub in ["sub-1", "sub-1-a", "sub-10", "sub-2", "sub-3", "sub-20"]}
-	packed = Table.decode(pack(None, tables))
+	packed = Table.decode(pack(None, tables)[0])
 	changed = {"sub-10": subject("sub-10", 1), "sub-2": None, "sub-6": subject("sub-6", 1)}
-	packed = Table.decode(pack(packed, changed))
+	packed = Table.decode(pack(packed, changed)[0])
 	tables.update({k: v for k, v in changed.items() if v is not None})
 	del tables["sub-2"]
 	assert set(packed.packed_subjects()) == set(tables)

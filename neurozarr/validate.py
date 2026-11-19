@@ -9,7 +9,7 @@ import pandas as pd
 from .diagnostics import Severity, ValidationIssue, ValidationReport
 from .entities import Entities
 from .constraints import validate_metadata, validate_segment
-from .errors import NeurozarrError, ValidationError
+from .errors import NeurozarrError, StoreIntegrityError, ValidationError
 from .readers.filetypes import companions, decodable, folder_kind
 
 if TYPE_CHECKING:
@@ -211,7 +211,13 @@ def inspect_store(target: object) -> ValidationReport:
 					report.add(_issue("store.corrupt_packed_index", Severity.ERROR,
 						f"{name} index is missing or does not match the summary's digest", str(target)))
 					continue
-				packed = Table.decode(packed_blob)
+				packed = Table.decode(packed_blob, repo._part_loader(name, None))
+				try:
+					for family in packed.families:
+						packed.child_offsets(family)  # fetches and checks each split-off part
+				except StoreIntegrityError as exc:
+					report.add(_issue("store.corrupt_packed_index", Severity.ERROR, str(exc), str(target)))
+					continue
 				for sub_id, packed_digest in sorted(info["subjects"].items()):
 					blob = repo._blob(sub_id) if packed_digest == summary.digest_of(sub_id) else None
 					if blob is not None and digest(blob) == packed_digest \

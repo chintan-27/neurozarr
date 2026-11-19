@@ -4,7 +4,7 @@ from functools import partial
 from importlib.metadata import PackageNotFoundError, version as package_version
 from pathlib import Path
 from urllib.parse import urlparse
-from typing import TYPE_CHECKING, Any, Iterator, Literal, cast
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Literal, cast
 import bisect
 import datetime
 import logging
@@ -935,7 +935,31 @@ class Repo:
 				if self.index_cache:
 					nzindex.disk_put(info["digest"], blob)
 			table = nzindex.CACHE.put(info["digest"], nzindex.Table.decode(blob))
+		# rebound on every use: a cached table may have been loaded by another Repo, whose
+		# view of the branch tip has since moved
+		table._load = self._part_loader(nzindex.DELTA if delta else nzindex.PACKED, version)
 		return table
+
+	def _part_loader(self, name: str, version: str | None, fresh: bool = False) -> "Callable[[str, str], bytes]":
+		"""Fetches the blob a packed index split off for one family (``_packed_ch``...),
+		checked against the digest its main blob recorded."""
+		def load(family: str, key: str) -> bytes:
+			blob = nzindex.disk_get(key) if self.index_cache else None
+			if blob is None:
+				blob = self._blob(f"{name}_{family}", version, fresh)
+				if blob is None or nzindex.digest(blob) != key:
+					raise StoreIntegrityError(f"{name}_{family} index is missing or does not match {name}")
+				if self.index_cache:
+					nzindex.disk_put(key, blob)
+			return blob
+		return load
+
+	def _put_packed(self, writer: Writer, name: str, blobs: tuple[bytes, dict[str, bytes]]) -> bytes:
+		main, parts = blobs
+		for family, part in parts.items():
+			writer.put_blob(f"{nzindex.INDEX_GROUP}/{name}_{family}", part)
+		writer.put_blob(f"{nzindex.INDEX_GROUP}/{name}", main)
+		return main
 
 	def _prefetch(self, subjects: list[str], version: str | None) -> None:
 		"""Fetch the indexes of these subjects that aren't cached, concurrently: on object
@@ -1018,8 +1042,8 @@ class Repo:
 		for sub in stale:
 			blob = updates.get(sub) if sub in updates else (self._blob(sub, fresh=True) if sub in digests else None)
 			tables[sub] = None if blob is None else nzindex.Table.decode(blob)
-		packed_blob = nzindex.pack(None if old is None else nzindex.Table.decode(old), tables)
-		writer.put_blob(f"{nzindex.INDEX_GROUP}/{nzindex.PACKED}", packed_blob)
+		previous_table = None if old is None else nzindex.Table.decode(old, self._part_loader(nzindex.PACKED, None, True))
+		packed_blob = self._put_packed(writer, nzindex.PACKED, nzindex.pack(previous_table, tables))
 		return {"digest": nzindex.digest(packed_blob), "subjects": digests}
 
 	def _redelta(self, writer: Writer, info: dict[str, Any], stale: set[str], digests: dict[str, str],
@@ -1037,8 +1061,8 @@ class Repo:
 		for sub in (have - live) | (live - have) | (live & updates.keys()):  # leaving, joining, changed again
 			blob = updates.get(sub) if sub in updates else (self._blob(sub, fresh=True) if sub in live else None)
 			tables[sub] = None if blob is None else nzindex.Table.decode(blob)
-		delta_blob = nzindex.pack(None if old is None else nzindex.Table.decode(old), tables)
-		writer.put_blob(f"{nzindex.INDEX_GROUP}/{nzindex.DELTA}", delta_blob)
+		previous_table = None if old is None else nzindex.Table.decode(old, self._part_loader(nzindex.DELTA, None, True))
+		delta_blob = self._put_packed(writer, nzindex.DELTA, nzindex.pack(previous_table, tables))
 		return {**packed, "delta": {"digest": nzindex.digest(delta_blob), "subjects": {s: digests[s] for s in live}}}
 
 	def _publish_subject_snapshots(self, touched: dict[str, str], message: str,

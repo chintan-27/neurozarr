@@ -182,3 +182,22 @@ def test_replacing_a_recording_keeps_sidecars_written_in_an_earlier_session(tmp_
 	assert row["_children"]["ch"]["status"] == ["good", "bad", "good"]  # channels.tsv, from the first session
 	assert row["_children"]["ch"]["max"] == pytest.approx([2e-6] * 3)  # statistics of the new data
 	assert reader.query("ch.status == 'bad' and ch.max < 3e-6").paths == ["sub-03/ses-1/eeg/task-rest"]
+
+
+def test_channels_and_events_load_only_for_queries_that_name_them(tmp_path, bids, monkeypatch):
+	import neurozarr.index as nzindex
+	monkeypatch.setattr(nzindex, "PACK_MIN", 1)
+	store = str(tmp_path / "s")
+	repo = Repo.init(store)
+	repo.add(BidsReader(bids))
+	repo.commit("import")
+	nzindex.CACHE.__init__()  # type: ignore[misc]
+	reader = Repo.open(store)
+	reader.index_cache = False
+	fetched = []
+	blob = reader._blob
+	monkeypatch.setattr(reader, "_blob", lambda name, *a, **k: fetched.append(name) or blob(name, *a, **k))
+	assert len(reader.query("sfreq == 200").paths) == 20
+	assert not [n for n in fetched if n.endswith(("_ch", "_ev"))]
+	assert reader.query("ch.status == 'bad'").paths
+	assert [n for n in fetched if n.endswith(("_ch", "_ev"))] == ["_packed_ch"]

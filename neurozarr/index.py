@@ -28,7 +28,7 @@ import struct
 from pathlib import Path
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from typing import Any, Iterable, cast
+from typing import Any, Callable, Iterable, cast
 
 import numpy as np
 import zarr
@@ -239,7 +239,7 @@ def encode(rows: list[dict[str, Any]], header: dict[str, Any] | None = None,
 		flat = {name: [v for part, k in zip(parts, counts) for v in (part.get(name) or [None] * k)] for name in names}
 		children[family] = (np.concatenate([[0], np.cumsum(counts, dtype=np.int64)]).astype(np.int64),
 							{name: _column(values) for name, values in flat.items()})
-	return _encode_columns([r["path"] for r in rows], columns, header, buffers, children)
+	return _encode_columns([r["path"] for r in rows], columns, header, buffers, children)[0]
 
 
 def _column(values: list[Any]) -> "Column":
@@ -257,30 +257,36 @@ Column = tuple[str, np.ndarray, list[str]]
 
 def _encode_columns(paths: list[str], columns: dict[str, Column], header: dict[str, Any] | None,
 					buffers: dict[str, np.ndarray] | None,
-					children: "dict[str, tuple[np.ndarray, dict[str, Column]]] | None" = None) -> bytes:
-	"""Already-columnar data -> a blob; ``paths`` sorted, every array in that row order."""
-	spec: dict[str, Any] = {}
-	parts: list[bytes] = []
-	offset = 0
+					children: "dict[str, tuple[np.ndarray, dict[str, Column]]] | None" = None,
+					split: bool = False) -> tuple[bytes, dict[str, bytes]]:
+	"""Already-columnar data -> a blob; ``paths`` sorted, every array in that row order.
+	``split``: each family of children goes in a blob of its own (returned beside the
+	main one, its digest in the main header), read only by a query that names it."""
+	body = bytearray()
+	bodies: dict[str, bytearray] = {}
 
-	def put(array: np.ndarray) -> dict[str, Any]:
-		nonlocal offset
+	def put(array: np.ndarray, sink: bytearray = body, family: str | None = None) -> dict[str, Any]:
 		data = np.ascontiguousarray(array).tobytes()
-		entry = {"offset": offset, "dtype": array.dtype.str, "shape": list(array.shape)}
-		parts.append(data + b"\0" * (-len(data) % 8))
-		offset += len(data) + (-len(data) % 8)
+		entry = {"offset": len(sink), "dtype": array.dtype.str, "shape": list(array.shape),
+				 **({"blob": family} if family else {})}
+		sink += data + b"\0" * (-len(data) % 8)
 		return entry
 
-	for name, (kind, array, dictionary) in sorted(columns.items()):
-		spec[name] = {"type": kind, **({"values": dictionary} if kind == "cat" else {}), **put(array)}
+	def described(cols: dict[str, Column], sink: bytearray = body, family: str | None = None) -> dict[str, Any]:
+		return {name: {"type": kind, **({"values": dictionary} if kind == "cat" else {}), **put(array, sink, family)}
+				for name, (kind, array, dictionary) in sorted(cols.items())}
+
+	spec = described(columns)
 	extra = {name: put(array) for name, array in (buffers or {}).items()}
-	kids = {family: {"offsets": put(offsets),
-					 "columns": {name: {"type": kind, **({"values": dictionary} if kind == "cat" else {}), **put(array)}
-								 for name, (kind, array, dictionary) in sorted(cols.items())}}
-			for family, (offsets, cols) in sorted((children or {}).items())}
+	kids: dict[str, Any] = {}
+	for family, (offsets, cols) in sorted((children or {}).items()):
+		sink, tag = (bodies.setdefault(family, bytearray()), family) if split else (body, None)
+		kids[family] = {"offsets": put(offsets, sink, tag), "columns": described(cols, sink, tag)}
+		if split:
+			kids[family]["digest"] = digest(bytes(sink))
 	head = json.dumps({"n": len(paths), "paths": paths, "columns": spec, "buffers": extra,
 					   **({"children": kids} if kids else {}), **(header or {})}, separators=(",", ":")).encode()
-	return _MAGIC + struct.pack("<Q", len(head)) + head + b"".join(parts)
+	return _MAGIC + struct.pack("<Q", len(head)) + head + bytes(body), {f: bytes(b) for f, b in bodies.items()}
 
 
 @dataclass
@@ -290,14 +296,26 @@ class Table:
 	header: dict[str, Any]
 	_body: memoryview
 	_cache: dict[Any, Any] = field(default_factory=dict)
+	# fetches a split-off family's blob by (family, digest), returning exactly those bytes
+	_load: "Callable[[str, str], bytes] | None" = None
 
 	@classmethod
-	def decode(cls, blob: bytes) -> "Table":
+	def decode(cls, blob: bytes, load: "Callable[[str, str], bytes] | None" = None) -> "Table":
 		if not blob.startswith(_MAGIC):
 			raise ValueError("not a neurozarr index blob")
 		(size,) = struct.unpack("<Q", blob[len(_MAGIC):len(_MAGIC) + 8])
 		start = len(_MAGIC) + 8
-		return cls(json.loads(blob[start:start + size]), memoryview(blob)[start + size:])
+		return cls(json.loads(blob[start:start + size]), memoryview(blob)[start + size:], _load=load)
+
+	def _body_of(self, family: str | None) -> memoryview:
+		if family is None:
+			return self._body
+		body = self._cache.get(("body", family))
+		if body is None:
+			if self._load is None:
+				raise ValueError(f"index part {family!r} is stored apart and this table has no loader")
+			body = self._cache[("body", family)] = memoryview(self._load(family, self.header["children"][family]["digest"]))
+		return cast(memoryview, body)
 
 	@property
 	def n(self) -> int:
@@ -314,13 +332,14 @@ class Table:
 		return ["path", *self.header["columns"]]
 
 	def _array(self, entry: dict[str, Any]) -> np.ndarray:
-		key = entry["offset"]  # decoded once per table: blobs are immutable
+		key = (entry.get("blob"), entry["offset"])  # decoded once per table: blobs are immutable
 		cached = self._cache.get(key)
 		if cached is not None:
 			return cast(np.ndarray, cached)
 		dtype = np.dtype(entry["dtype"])
 		count = int(np.prod(entry["shape"])) if entry["shape"] else 1
-		array = np.frombuffer(self._body, dtype=dtype, count=count, offset=entry["offset"]).reshape(entry["shape"])
+		array = np.frombuffer(self._body_of(entry.get("blob")), dtype=dtype, count=count,
+							  offset=entry["offset"]).reshape(entry["shape"])
 		self._cache[key] = array
 		return array
 
@@ -393,7 +412,7 @@ class Table:
 		if spec is None:
 			return Table({"n": 0, "paths": [], "columns": {}, "buffers": {}}, memoryview(b""))
 		offsets = self.child_offsets(family)
-		return Table({"n": int(offsets[-1]), "paths": [], "columns": spec["columns"], "buffers": {}}, self._body)
+		return _Window({"n": int(offsets[-1]), "paths": [], "columns": spec["columns"], "buffers": {}}, self, slice(None))
 
 	def row(self, i: int) -> dict[str, Any]:
 		return {name: value for name in self.columns
@@ -758,7 +777,7 @@ def update_summary(previous: "Summary | None", changed: dict[str, "SubjectStats 
 			blooms = [_bloom_rows(t, name, spec, rows) for (t, rows), spec in zip(parts, specs)]
 			sets[name] = {"bloom": True}
 			buffers[f"bloom:{name}"] = np.concatenate(blooms)[order]
-	return _encode_columns([paths[i] for i in order], columns, {"sets": sets, **(header or {})}, buffers)
+	return _encode_columns([paths[i] for i in order], columns, {"sets": sets, **(header or {})}, buffers)[0]
 
 
 def _merge_codes(parts: list[tuple[np.ndarray, list[str], np.ndarray]]) -> tuple[np.ndarray, list[str]]:
@@ -795,7 +814,7 @@ _TEXT = "\x00text"  # the text half of a column that is numeric in some subjects
 _FORMAT_KEYS = ("n", "paths", "columns", "buffers")
 
 
-def pack(previous: "Table | None", stale: dict[str, "Table | None"]) -> bytes:
+def pack(previous: "Table | None", stale: dict[str, "Table | None"]) -> tuple[bytes, dict[str, bytes]]:
 	"""Every subject's index rows in one blob: ``previous`` (a packed index) with the
 	``stale`` subjects replaced by their current index (None = removed).
 
@@ -803,7 +822,8 @@ def pack(previous: "Table | None", stale: dict[str, "Table | None"]) -> bytes:
 	with the subject's own index header and column types. A column that is numeric in
 	some subjects and text in others is stored both ways, so each subject's slice reads
 	it back exactly as its own index had it. Children (channels, events) follow their
-	rows, the same way.
+	rows, the same way, each family in a blob of its own (returned beside the main one):
+	they were three quarters of the bytes, and only a query naming them needs them.
 	"""
 	parts: list[tuple[Table, np.ndarray]] = []
 	headers: dict[str, dict[str, Any]] = {}
@@ -849,7 +869,7 @@ def pack(previous: "Table | None", stale: dict[str, "Table | None"]) -> bytes:
 	info = json.dumps({sub: headers[sub] for sub in ids}, separators=(",", ":")).encode()
 	return _encode_columns(paths, columns, {"subject_ids": ids}, {
 		"subject_start": np.array(starts, dtype=np.int64), "subject_stop": np.array(stops, dtype=np.int64),
-		"subject_info": np.frombuffer(info, dtype=np.uint8)}, children)
+		"subject_info": np.frombuffer(info, dtype=np.uint8)}, children, split=True)
 
 
 def _ranges(starts: np.ndarray, counts: np.ndarray) -> np.ndarray:
