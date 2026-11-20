@@ -28,7 +28,14 @@ import os
 import struct
 import threading
 from collections.abc import Callable
-from compression import zstd
+def _decompress(data: bytes) -> bytes:
+	"""zstd: the standard library's from Python 3.14, else numcodecs' (zarr depends on it)."""
+	try:
+		from compression import zstd
+	except ImportError:  # 3.12, 3.13
+		from numcodecs import Zstd  # type: ignore[import-untyped]
+		return bytes(Zstd().decode(data))
+	return zstd.decompress(data)
 from pathlib import Path
 from typing import Any, cast
 from urllib.parse import urlparse
@@ -120,7 +127,7 @@ def blob(repo: Path, snapshot_id: str, path: str) -> bytes | None:
 			return b""
 		refs = _refs(repo, snap, node)
 		raw = _read(repo, refs.get((0,)))
-		return bytes(meta.get("fill_value", 0) for _ in range(shape[0])) if raw is None else zstd.decompress(raw)
+		return bytes(meta.get("fill_value", 0) for _ in range(shape[0])) if raw is None else _decompress(raw)
 	except Unsupported:
 		raise
 	except Exception as exc:  # noqa: BLE001
@@ -195,7 +202,7 @@ def _load(path: Path, kind: int) -> bytes:
 	spec, file_type, compression = data[36], data[37], data[38]
 	if spec not in _SPECS or file_type != kind or compression not in (0, 1):
 		raise Unsupported(f"{path}: spec {spec}, type {file_type}, compression {compression} not read here")
-	return zstd.decompress(data[_HEADER:]) if compression == 1 else data[_HEADER:]
+	return _decompress(data[_HEADER:]) if compression == 1 else data[_HEADER:]
 
 
 def _read(repo: Path, ref: Chunk | None) -> bytes | None:

@@ -1,3 +1,5 @@
+from __future__ import annotations  # annotations unevaluated before 3.14 too: zarr, icechunk and pandas load on first use
+
 import base64
 import itertools
 import json

@@ -27,7 +27,9 @@ r = Repo.open(sys.argv[1])
 assert len(r.select.recordings(recording.task == "rest").ids) == 3
 assert len(r.select.segments(segment.data.max > -1)) == 30
 assert len(r.query("task == 'rest'")) == 3
-loaded = [m for m in ("icechunk", "zarr", "pandas", "numcodecs") if type(sys.modules[m]).__name__ != "_LazyModule"]
+# before Python 3.14, numcodecs is the zstd decoder Icechunk's files are read with
+lazy = ("icechunk", "zarr", "pandas") + (("numcodecs",) if sys.version_info >= (3, 14) else ())
+loaded = [m for m in lazy if type(sys.modules[m]).__name__ != "_LazyModule"]
 print(loaded)
 """, store)
 	assert out.returncode == 0, out.stderr

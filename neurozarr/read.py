@@ -1,3 +1,5 @@
+from __future__ import annotations  # annotations unevaluated before 3.14 too: zarr, icechunk and pandas load on first use
+
 import asyncio
 import base64
 import os
@@ -83,7 +85,7 @@ _SCRATCH = threading.local()
 def _pool() -> ThreadPoolExecutor:
 	global _POOL
 	if _POOL is None:
-		_POOL = ThreadPoolExecutor(max_workers=os.process_cpu_count() or 4, thread_name_prefix="neurozarr-decode")
+		_POOL = ThreadPoolExecutor(max_workers=util.cpu_count(), thread_name_prefix="neurozarr-decode")
 	return _POOL
 
 

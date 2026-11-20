@@ -1,3 +1,5 @@
+from __future__ import annotations  # annotations unevaluated before 3.14 too: zarr, icechunk and pandas load on first use
+
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeAlias

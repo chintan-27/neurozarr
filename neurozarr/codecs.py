@@ -35,6 +35,8 @@ chunk shape:
   "size" probes at the cheaper level.
 """
 
+from __future__ import annotations  # annotations unevaluated before 3.14 too: zarr, icechunk and pandas load on first use
+
 import math
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator

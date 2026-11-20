@@ -5,6 +5,8 @@ types; a Writer's only job is to place them correctly in the store's tree.
 Write a new Reader by yielding these -- nothing else touches Zarr, so the
 output structure can't drift no matter what the source looks like."""
 
+from __future__ import annotations  # annotations unevaluated before 3.14 too: zarr, icechunk and pandas load on first use
+
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterator, Protocol
