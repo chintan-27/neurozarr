@@ -17,14 +17,16 @@ def test_a_local_search_loads_none_of_them(tmp_path):
 	store = str(tmp_path / "s")
 	repo = Repo.init(store)
 	raw = mne.io.RawArray(np.zeros((2, 500)), mne.create_info(["a", "b"], 100.0, "eeg"), verbose=False)
-	repo.create_subject("sub-1").add_visit("ses-1").add_recording(raw, task="rest")
+	for sub in ("sub-1", "sub-2", "sub-3"):  # several: a search reads their own indexes, prefetched together
+		repo.create_subject(sub).add_visit("ses-1").add_recording(raw, task="rest")
 	repo.commit("one")
 	out = _run("""
 import sys
 from neurozarr import Repo, recording, segment
 r = Repo.open(sys.argv[1])
-assert r.select.recordings(recording.task == "rest").ids == ["sub-1/ses-1/ieeg/task-rest"]
-assert len(r.select.segments(segment.data.max > -1)) == 10
+assert len(r.select.recordings(recording.task == "rest").ids) == 3
+assert len(r.select.segments(segment.data.max > -1)) == 30
+assert len(r.query("task == 'rest'")) == 3
 loaded = [m for m in ("icechunk", "zarr", "pandas", "numcodecs") if type(sys.modules[m]).__name__ != "_LazyModule"]
 print(loaded)
 """, store)

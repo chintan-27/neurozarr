@@ -992,7 +992,8 @@ class Repo:
 		missing = [s for s in subjects if (key := summary.digest_of(s)) is not None and nzindex.CACHE.get(key) is None]
 		if len(missing) < 2:
 			return
-		self._dataset_root(version)  # open once, before the threads share it
+		if self._direct_dataset(version) is None:  # remote: open once, before the threads share it
+			self._dataset_root(version)
 		with ThreadPoolExecutor(max_workers=min(16, len(missing))) as pool:
 			list(pool.map(lambda sub_id: self._subject_table(sub_id, version), missing))
 
