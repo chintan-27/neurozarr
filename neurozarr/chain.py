@@ -21,6 +21,7 @@ Nothing runs until a result is asked for, and every step reads the same version.
 import ast
 import difflib
 import operator
+import os
 import re
 import warnings
 from collections import Counter
@@ -711,6 +712,10 @@ class ChainExplanation:
 			lines.append(f"step {i}    {step.level}s where {step.text}: {step.matches:,} match")
 			for name, how in step.notes.items():
 				lines.append(f"          {name} -> {how}")
+			if step.matches < 0:
+				lines[-1] = f"step {i}    {step.level}s where {step.text}"
+			if step.plan and "cache" in step.plan:
+				lines.append(f"          {step.plan['cache']}")
 			if step.plan and "statistics_read" in step.plan:
 				p = step.plan
 				lines.append(f"          per-window statistics read for {p['candidates']:,} recordings: "
@@ -740,11 +745,26 @@ class Selection:
 	``repo.select``; every step returns a new Selection."""
 
 	def __init__(self, repo: "Repo", version: str | None, resolver: Resolver,
-				 steps: tuple[tuple[str, Any, str], ...] = (), order: "tuple[Field, bool] | None" = None,
-				 limit: int | None = None):
+				 steps: tuple[tuple[str, Any, str, Any, str | None], ...] = (),
+				 order: "tuple[Field, bool] | None" = None, limit: int | None = None,
+				 within: "frozenset[str] | None" = None, keep: "frozenset[Any] | None" = None):
 		self._repo, self._version, self._resolver = repo, version, resolver
+		# each step: (level, its condition on index columns, as text, as written, kind of item)
 		self._steps, self._order, self._limit = steps, order, limit
+		self._within, self._keep = within, keep  # only these subjects; only these results (diffs)
 		self._cache: tuple[_Result, list[Step]] | None = None
+
+	def _variant(self, **changes: Any) -> "Selection":
+		fields = {"steps": self._steps, "order": self._order, "limit": self._limit, "within": self._within,
+				  "keep": self._keep, **changes}
+		return Selection(self._repo, self._version, self._resolver, **fields)
+
+	def _replay(self, other: "Selection") -> "Selection":
+		"""``other``'s steps, written again here: resolved in this version (its own names)."""
+		out = self
+		for level, _, _, node, kind in other._steps:
+			out = out._step(level, () if node is None else (Cond(node),), {}, kind)
+		return out
 
 	@classmethod
 	def root(cls, repo: "Repo", version: str | None = None) -> "Selection":
@@ -772,7 +792,7 @@ class Selection:
 		if kind is not None:
 			expr = Cmp("kind", "==", kind) if expr is None else And((expr, Cmp("kind", "==", kind)))
 		text = _text_of(node) + (f" (kind {kind})" if kind else "")
-		return Selection(self._repo, self._version, self._resolver, (*self._steps, (level, expr, text)))
+		return self._variant(steps=(*self._steps, (level, expr, text, node, kind)), order=None, limit=None)
 
 	def subjects(self, *conds: Any, **fields: Any) -> "Selection":
 		"""Subjects: those meeting the conditions (of those kept so far, or with something kept)."""
@@ -811,11 +831,11 @@ class Selection:
 
 	def sort(self, by: Field, descending: bool = False) -> "Selection":
 		"""Ordered by a field (missing values last); the default order is by path."""
-		return Selection(self._repo, self._version, self._resolver, self._steps, (by, descending), self._limit)
+		return self._variant(order=(by, descending))
 
 	def limit(self, n: int) -> "Selection":
 		"""At most the first ``n``."""
-		return Selection(self._repo, self._version, self._resolver, self._steps, self._order, n)
+		return self._variant(limit=n)
 
 	# ---- running
 
@@ -823,13 +843,9 @@ class Selection:
 		if not self._steps:
 			raise ValidationError("pick a level first: repo.select.subjects(...), .recordings(...) ...")
 		if self._cache is None:
-			result: _Result | None = None
-			trace: list[Step] = []
-			for level, expr, text in self._steps:
-				result = self._eval(level, expr, result)
-				notes = {k: v for k, v in self._resolver.notes.items() if k in text}
-				trace.append(Step(level, text, len(result.keys), notes, result.plan))
-			assert result is not None
+			result, trace = self._base()
+			if self._keep is not None:
+				result = _take(result, np.array([i for i, k in enumerate(result.keys) if k in self._keep], dtype=np.intp))
 			if self._order is not None or self._limit is not None:
 				order = np.arange(len(result.keys))
 				if self._order is not None:
@@ -843,6 +859,194 @@ class Selection:
 				result = _take(result, order)
 			self._cache = (result, trace)
 		return self._cache
+
+	def _evaluate(self, within: "frozenset[str] | None") -> tuple[_Result, list[Step]]:
+		"""Every step, in order (among ``within`` subjects only, if given)."""
+		result: _Result | None = None if within is None else _Result("subject", sorted(within))
+		trace: list[Step] = []
+		for level, expr, text, _, _ in self._steps:
+			result = self._eval(level, expr, result)
+			notes = {k: v for k, v in self._resolver.notes.items() if k in text}
+			trace.append(Step(level, text, len(result.keys), notes, result.plan))
+		assert result is not None
+		return result, trace
+
+	# ---- the result cache: each chain's matches per version, on disk; a later version
+	# searches again only the subjects that changed (a chain never looks across subjects)
+
+	_CACHE_FROM = 0.05  # seconds: cheaper searches aren't worth a file
+	_CACHE_MAX = 200_000  # matches: bigger results aren't kept
+
+	def _signature(self) -> str | None:
+		"""What a cached result must have been computed from: the store, the steps as the
+		index sees them (after names were resolved in this version), and the code."""
+		import hashlib
+		if self._within is not None or getattr(self._repo, "_pending_aliases", None) is not None \
+				or os.environ.get("NEUROZARR_RESULT_CACHE", "1") == "0" or self._version is None:
+			return None
+		text = repr((str(self._repo.target), [(level, expr, kind) for level, expr, _, _, kind in self._steps],
+					 self._resolver.aliases, self._repo._package_version()))
+		return hashlib.blake2b(text.encode(), digest_size=16).hexdigest()
+
+	def _base(self) -> tuple[_Result, list[Step]]:
+		import json
+		import time
+		from .index import _disk_dir
+		signature = self._signature()
+		if signature is None:
+			return self._evaluate(self._within)
+		path = _disk_dir().parent / "results" / f"{signature}.json"
+		level = self._steps[-1][0]
+		entry: dict[str, Any] | None = None
+		try:
+			entry = json.loads(path.read_text())
+		except (OSError, ValueError):
+			pass
+		if entry is not None and entry.get("version") == self._version:
+			result = self._from_keys(level, [_key(k) for k in entry["keys"]], entry.get("frame"))
+			return result, self._cached_trace(result, "from the result cache")
+		started = time.perf_counter()
+		changed = self._changed_since(entry.get("version")) if entry is not None else None
+		total = self._resolver.summary.table.n if self._resolver.summary is not None else 0
+		if entry is not None and changed is not None and len(changed) <= total // 2:
+			fresh, _ = self._evaluate(frozenset(changed))
+			old = [_key(k) for k in entry["keys"]]
+			kept = [i for i, k in enumerate(old) if _subject_of(k) not in changed]
+			keys = [old[i] for i in kept] + list(fresh.keys)
+			frame = None
+			if entry.get("frame") is not None:
+				fresh_frame = _frame_columns(fresh)
+				frame = {c: [entry["frame"][c][i] for i in kept] + fresh_frame[c] for c in entry["frame"]}
+			order = sorted(range(len(keys)), key=lambda i: _key_order(keys[i]))
+			keys = [keys[i] for i in order]
+			frame = None if frame is None else {c: [v[i] for i in order] for c, v in frame.items()}
+			result = self._from_keys(level, keys, frame)
+			trace = self._cached_trace(result, f"cached at an earlier version; {len(changed):,} of {total:,} "
+											   "subjects changed since, searched again")
+		else:
+			result, trace = self._evaluate(None)
+		if time.perf_counter() - started >= self._CACHE_FROM and len(result.keys) <= self._CACHE_MAX:
+			try:
+				path.parent.mkdir(parents=True, exist_ok=True)
+				part = path.with_suffix(f".{os.getpid()}.tmp")
+				part.write_text(json.dumps({"version": self._version, "keys": [list(k) if isinstance(k, tuple) else k
+																			   for k in result.keys],
+											"frame": _frame_columns(result) if result.frame is not None else None}))
+				os.replace(part, path)
+			except OSError:
+				pass  # a cache: not being able to write it changes nothing
+		return result, trace
+
+	def _changed_since(self, version: str | None) -> set[str] | None:
+		"""Subjects whose snapshot differs between ``version`` and this one (None: unknown)."""
+		if version is None:
+			return None
+		try:
+			before, after = self._repo._manifest(version), self._repo._manifest(self._version)
+		except Exception:  # noqa: BLE001 -- a version this store doesn't have: start over
+			return None
+		if before is None or after is None:
+			return None
+		a, b = before.subject_snapshots, after.subject_snapshots
+		return {sub for sub in a.keys() | b.keys() if a.get(sub) != b.get(sub)}
+
+	def _cached_trace(self, result: _Result, how: str) -> list[Step]:
+		*inner, (level, _, text, _, _) = self._steps
+		steps = [Step(lv, tx, -1, {}, None) for lv, _, tx, _, _ in inner]
+		return [*steps, Step(level, text, len(result.keys), {k: v for k, v in self._resolver.notes.items() if k in text},
+							 {**(result.plan or {}), "cache": how})]
+
+	def _from_keys(self, level: str, keys: list[Any], frame: dict[str, list[Any]] | None) -> _Result:
+		"""A result rebuilt from its keys (and, for windows and segments, their statistics):
+		the catalog rows they come from, read for those recordings only."""
+		if level == "subject":
+			return _Result("subject", list(keys))
+		if level == "session":
+			return _Result("session", [tuple(k) for k in keys])
+		paths = sorted({k if level == "recording" else k[0] for k in keys})
+		found = self._query(Cmp("path", "in", tuple(paths))) if paths else None
+		where: dict[str, tuple[int, int]] = {}  # path -> (part, row)
+		parts: list[Part] = [] if found is None else list(found._parts)
+		for p, part in enumerate(parts):
+			table, rows = part[0], part[1]
+			for row in rows.tolist():
+				where[table.paths[row]] = (p, row)
+		family = {"channel": "ch", "event": "ev", "segment": "ch"}.get(level)
+		positions: list[tuple[int, int]] = []
+		for k in keys:
+			p, row = where[k if level == "recording" else k[0]]
+			if family is None:
+				positions.append((p, row))
+			else:
+				positions.append((p, int(parts[p][0].child_offsets(family)[row]) + int(k[1])))
+		chunks: list[tuple[Part, np.ndarray]] = []
+		for p, idx in positions:  # consecutive keys of one part: one chunk
+			if chunks and chunks[-1][0] is parts[p]:
+				chunks[-1] = (parts[p], np.append(chunks[-1][1], idx))
+			else:
+				chunks.append((parts[p], np.array([idx], dtype=np.intp)))
+		plan = dict(found._plan) if found is not None else {}
+		view_of = None if found is None else found._view_of
+		if level not in _MEASURED:
+			return _Result(level, list(keys), chunks, view_of, plan)
+		assert frame is not None
+		built: dict[str, Any] = {c: np.array([np.nan if v is None else v for v in vals], dtype=float)
+								 for c, vals in frame.items()}
+		built["part"] = np.array([p for p, _ in positions], dtype=np.intp)
+		built["row"] = np.array([where[k[0]][1] for k in keys], dtype=np.intp)
+		if level == "segment":
+			built["child"] = np.array([i for _, i in positions], dtype=np.intp)
+		built["path"] = np.array([k[0] for k in keys], dtype=object)
+		return _Result(level, list(keys), [(c[0], c[1]) for c in chunks], view_of, plan, built)
+
+	# ---- versions
+
+	def diff(self, other: str) -> "ChainDiff":
+		"""This selection in this version against ``other`` (any version name): what was
+		added, removed, and changed -- its fields, or its data. Only subjects whose snapshot
+		differs are searched; the rest can't differ (a chain never looks across subjects)."""
+		after = Selection.root(self._repo, other)._replay(self)
+		base = self._variant(order=None, limit=None, keep=None)
+		changed = base._changed_since(after._version)
+		if changed is None:
+			raise ValidationError(f"can't compare with {other!r}")
+		within = frozenset(changed)
+		a, b = base._variant(within=within), after._variant(within=within)
+		ra, rb = a._run()[0], b._run()[0]
+		ka, kb = set(ra.keys), set(rb.keys)
+		rows_a = dict(zip(ra.keys, a._infos(ra))) if ra.keys else {}
+		rows_b = dict(zip(rb.keys, b._infos(rb))) if rb.keys else {}
+		touched = self._touched(after._version, changed)
+		changes: dict[Any, list[str]] = {}
+		for key in ka & kb:
+			fields = sorted(c for c in set(rows_a[key]) | set(rows_b[key]) if not _same(rows_a[key].get(c), rows_b[key].get(c)))
+			what = [f"fields: {', '.join(fields)}"] if fields else []
+			data = _data_changed(key, rb.level, touched)
+			if data:
+				what.append(data)
+			if what:
+				changes[key] = what
+		return ChainDiff(self._version, after._version, after._variant(within=within, keep=frozenset(kb - ka)),
+						 base._variant(within=within, keep=frozenset(ka - kb)),
+						 after._variant(within=within, keep=frozenset(changes)), changes,
+						 len(changed), self._resolver.summary.table.n if self._resolver.summary is not None else 0)
+
+	def since(self, version: str) -> "Selection":
+		"""Of this selection, what is new or changed since ``version``."""
+		d = Selection.root(self._repo, version)._replay(self).diff(self._version or self._repo._branch)
+		return self._variant(within=d.added._within, keep=frozenset((d.added._keep or frozenset()) | set(d.changes)))
+
+	def _touched(self, other: str | None, subjects: set[str]) -> dict[str, dict[str, set[str]]]:
+		"""Per changed subject, its items whose data or metadata changed between the versions."""
+		out: dict[str, dict[str, set[str]]] = {}
+		try:
+			found = self._repo.diff(self._version, other)["subjects"]
+		except Exception:  # noqa: BLE001 -- histories that don't meet: data changes unknown
+			return {sub: {"unknown": set()} for sub in subjects}
+		for sub, entry in found.items():
+			out[sub] = {"data": {f"{sub}/{p}" for p in entry.get("changed", []) + entry.get("added", [])},
+						"attrs": {f"{sub}/{p}" for p in entry.get("attrs", [])}}
+		return out
 
 	def _eval(self, level: str, expr: Any, previous: _Result | None) -> _Result:
 		if level == "subject":
@@ -1375,7 +1579,7 @@ class Selection:
 
 	def _plan(self, pieces: list["Piece"], layouts: dict[str, "Layout"], dtype: Any, edges: str) -> "ReadPlan":
 		from .plan import ReadPlan
-		label = " -> ".join(f"{level}s({text})" for level, _, text in self._steps)
+		label = " -> ".join(f"{level}s({text})" for level, _, text, _, _ in self._steps)
 		return ReadPlan(pieces, layouts, dtype, edges, stored=lambda path: self._repo._data_refs(path, self._version),
 						direct=lambda path: self._repo._direct_recording(path, self._version), label=label,
 						version=self._version, hooks=self._repo)
@@ -1464,7 +1668,7 @@ class Selection:
 	def __repr__(self) -> str:
 		if not self._steps:
 			return "<Selection: pick a level>"
-		return f"<Selection {' -> '.join(f'{level}s' for level, _, _ in self._steps)}>"
+		return f"<Selection {' -> '.join(f'{level}s' for level, *_ in self._steps)}>"
 
 
 def _opener(view_of: Any, path: str) -> Callable[[], Any]:
@@ -1503,6 +1707,82 @@ def _piece(layout: "Layout", rows: list[int | None], start: int, stop: int, info
 	names = [layout.names[r] if r is not None and r < len(layout.names) else (str(r) if r is not None else None)
 			 for r in rows]
 	return Piece(layout.path, rows, start, stop, {**info, "recording": layout.path, "channels": names})
+
+
+@dataclass
+class ChainDiff:
+	"""A selection in two versions: ``added``, ``removed`` and ``changed`` (each a
+	Selection), and for each changed one what changed (``changes``)."""
+
+	before: str | None
+	after: str | None
+	added: Selection
+	removed: Selection
+	changed: Selection
+	changes: dict[Any, list[str]]
+	compared: int  # subjects searched in both versions
+	subjects: int
+
+	@property
+	def df(self) -> "pd.DataFrame":
+		import pandas as pd
+		rows = [{"id": k, "status": "added"} for k in self.added.ids]
+		rows += [{"id": k, "status": "removed"} for k in self.removed.ids]
+		rows += [{"id": k, "status": "changed", "what": "; ".join(self.changes[k])} for k in self.changed._run()[0].keys]
+		return pd.DataFrame(rows, columns=["id", "status", "what"])
+
+	def explain(self) -> str:
+		return "\n".join([
+			f"versions  {self.before} -> {self.after}",
+			f"searched  {self.compared:,} of {self.subjects:,} subjects (the others' snapshots are the same in both)",
+			f"result    {len(self.added):,} added, {len(self.removed):,} removed, {len(self.changes):,} changed"])
+
+	def __repr__(self) -> str:
+		return f"<ChainDiff +{len(self.added)} -{len(self.removed)} ~{len(self.changes)}>"
+
+
+def _key(value: Any) -> Any:
+	"""A key as JSON gives it back: lists -> tuples."""
+	return tuple(value) if isinstance(value, list) else value
+
+
+def _subject_of(key: Any) -> str:
+	path = key if isinstance(key, str) else key[0]
+	return str(path).split("/", 1)[0]
+
+
+def _key_order(key: Any) -> tuple[Any, ...]:
+	return (key,) if isinstance(key, str) else tuple("" if v is None else v for v in key)
+
+
+def _frame_columns(result: _Result) -> dict[str, list[Any]]:
+	frame = result.frame or {}
+	return {c: [None if isinstance(v, float) and np.isnan(v) else v for v in frame[c].tolist()]
+			for c in frame if c.startswith(("seg.", "win."))}
+
+
+def _same(a: Any, b: Any) -> bool:
+	if isinstance(a, float) and isinstance(b, float) and np.isnan(a) and np.isnan(b):
+		return True
+	try:
+		return bool(a == b)
+	except (TypeError, ValueError):
+		return False
+
+
+def _data_changed(key: Any, level: str, touched: dict[str, dict[str, set[str]]]) -> str | None:
+	"""Whether the data under ``key`` changed between the versions ("data"), or might have."""
+	sub = _subject_of(key)
+	entry = touched.get(sub)
+	if entry is None:
+		return None
+	if "unknown" in entry:
+		return "data: unknown (histories don't meet)"
+	if level in ("subject", "session"):
+		prefix = sub if level == "subject" else f"{key[0]}/{key[1]}"
+		return "contents" if any(p == prefix or p.startswith(prefix + "/") for p in entry["data"] | entry["attrs"]) else None
+	path = key if level == "recording" else key[0]
+	return "data" if path in entry["data"] else None
 
 
 def _holds(q: Q, counts: np.ndarray) -> np.ndarray:

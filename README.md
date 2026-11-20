@@ -251,6 +251,8 @@ repo.select.segments(segment.data.rms > 200 * uV).around(1 * s, 1 * s).load()
 repo.select.channels(channel.name == "Cz").read(tmin=0, tmax=60).load()
 ```
 
+Selections understand versions: `old = repo.select.at("v1").segments(...)`; `d = old.diff("v2")` gives `d.added`, `d.removed`, `d.changed` (each a selection) and `d.changes` (fields, or data, per changed match); `repo.select.recordings(...).since("v3")` keeps only what is new or changed since then. Only subjects whose snapshot differs between the versions are searched. Results are also kept on disk per version, so a repeat search is read back, and a search after a commit searches again only the subjects it changed (`NEUROZARR_RESULT_CACHE=0` turns this off).
+
 What plans read is noted in a local log (this machine only; `NEUROZARR_ACCESS_LOG=0` turns it off): `repo.access_log.df()`. **Chunk rank** -- a random walk over chunks, along links learned from the log and the data's own structure (next chunk in time, same chunk of the next subject) -- ranks what is likely read next: `plan.load(prefetch=8)` fetches that much ahead in the background. `with repo.record() as reads: ...` then `reads.save("reads.json")` (or `plan.save(...)`) keeps a script's reads; `repo.replay("reads.json")` fetches them ahead, e.g. on a compute node before the job starts.
 
 Windows past a recording's ends are padded with NaN (`edges="clip"` or `"drop"` otherwise); `load()` refuses a result over half the machine's memory.
