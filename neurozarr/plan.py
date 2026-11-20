@@ -52,6 +52,11 @@ class Piece:
 	info: dict[str, Any]
 
 
+def reads_document(plans: list[dict[str, Any]]) -> dict[str, Any]:
+	"""What ``plan.save`` and ``repo.record`` write: plans, each its query, version and chunks."""
+	return {"neurozarr_reads": 1, "plans": plans}
+
+
 def _memory() -> int:
 	try:
 		return int(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES"))
@@ -138,7 +143,8 @@ class ReadPlan:
 
 	def __init__(self, pieces: list[Piece], layouts: dict[str, Layout], dtype: Any = None, edges: str = "pad",
 				 stored: "Callable[[str], dict[tuple[int, ...], Any] | None] | None" = None,
-				 direct: "Callable[[str], dict[str, Any] | None] | None" = None):
+				 direct: "Callable[[str], dict[str, Any] | None] | None" = None, label: str = "",
+				 version: str | None = None, hooks: Any = None):
 		if edges not in ("pad", "clip", "drop"):
 			raise ValidationError("edges must be 'pad', 'clip' or 'drop'")
 		kept = []
@@ -151,6 +157,8 @@ class ReadPlan:
 				piece.start, piece.stop = max(0, piece.start), min(n, piece.stop)
 			kept.append(piece)
 		self.pieces, self.layouts, self._stored, self._direct = kept, layouts, stored, direct
+		self.label, self.version, self._hooks = label, version, hooks  # hooks: the Repo (access log, prefetch)
+		self.prefetching: "Future[Any] | None" = None
 		self.dtype = np.dtype(np.float64 if dtype is None else dtype)
 
 	def _chunks_of(self, piece: Piece) -> list[tuple[int, int]]:
@@ -231,8 +239,25 @@ class ReadPlan:
 			out[ks, a - piece.start:b - piece.start] = values
 		return out
 
+	def keys(self) -> list[tuple[str, int, int]]:
+		"""Every chunk to read, as (recording, channel block, time chunk), in reading order."""
+		return [(path, i, j) for path, coords in self.chunks.items() for i, j in coords]
+
+	def save(self, path: "str | os.PathLike[str]") -> None:
+		"""Write this plan's chunks to a file ``repo.replay`` reads (e.g. on another machine,
+		before a job starts)."""
+		import json
+		with open(path, "w") as f:
+			json.dump(reads_document([self.record()]), f)
+
+	def record(self) -> dict[str, Any]:
+		return {"query": self.label, "version": self.version,
+				"chunks": {path: [list(c) for c in coords] for path, coords in self.chunks.items()}}
+
 	def __iter__(self) -> Iterator[tuple[dict[str, Any], np.ndarray]]:
 		chunks = self.chunks
+		if self._hooks is not None:
+			self._hooks._accessed(self)
 		order = list(dict.fromkeys(p.recording for p in self.pieces))
 		by_recording: dict[str, list[Piece]] = {}
 		for piece in self.pieces:
@@ -252,9 +277,11 @@ class ReadPlan:
 		return {**piece.info, "start": piece.start / layout.sfreq, "stop": piece.stop / layout.sfreq,
 				"padded": piece.start < 0 or piece.stop > layout.shape[1]}
 
-	def load(self, max_bytes: int | None = None) -> Loaded:
+	def load(self, max_bytes: int | None = None, prefetch: int | None = None) -> Loaded:
 		"""Read every window. Refuses a result over ``max_bytes`` (default: half this
-		machine's memory) -- iterate over the plan for one window at a time instead."""
+		machine's memory) -- iterate over the plan for one window at a time instead.
+		``prefetch``: then fetch this many chunks likely read next (by chunk rank, see
+		:mod:`neurozarr.access`) in the background; default ``repo.prefetch``."""
 		limit = _memory() // 2 if max_bytes is None else max_bytes
 		if self.nbytes > limit:
 			raise ValidationError(f"the result would be {self.nbytes / 1e9:,.1f} GB, over {limit / 1e9:,.1f} GB: "
@@ -266,6 +293,9 @@ class ReadPlan:
 			layout = self.layouts[info["recording"]]
 			rates.append(layout.sfreq)
 			names.append(list(info.get("channels", [])))
+		count = getattr(self._hooks, "prefetch", 0) if prefetch is None else prefetch
+		if count and self._hooks is not None:
+			self.prefetching = self._hooks._prefetch_after(self, count)
 		return Loaded(infos, arrays, rates, names)
 
 	def __len__(self) -> int:

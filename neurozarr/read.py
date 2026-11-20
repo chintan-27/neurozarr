@@ -255,8 +255,19 @@ def decode_chunks(array: zarr.Array, coords: "list[tuple[int, int]]") -> "dict[t
 		else:
 			codec.decode(raw, out=chunk)
 		out[ij] = cut(*ij, chunk)
+		if key is not None:
+			_remember(key, out[ij])
 	store, base = array.store_path.store, array.store_path.path
 	encode = cast(ArrayV3Metadata, array.metadata).chunk_key_encoding.encode_chunk_key
+	# a remote Icechunk session reads one snapshot: (snapshot, array, chunk) names the bytes
+	session = getattr(store, "session", None)  # read-only only: a writable one's chunks may be staged
+	snapshot = session.snapshot_id if session is not None and getattr(session, "read_only", False) else None
+	keys = {ij: None if snapshot is None else ("remote", snapshot, base, ij) for ij in coords}
+	for ij, key in list(keys.items()):
+		hit = None if key is None else _recall(key)
+		if hit is not None:
+			out[ij] = hit
+			del keys[ij]
 
 	async def run() -> None:
 		loop = asyncio.get_running_loop()
@@ -267,9 +278,9 @@ def decode_chunks(array: zarr.Array, coords: "list[tuple[int, int]]") -> "dict[t
 			key = encode(ij)
 			async with gate:
 				buf = await store.get(f"{base}/{key}" if base else key, proto)
-			await loop.run_in_executor(_pool(), decode, None if buf is None else buf.as_numpy_array(), ij, None)
+			await loop.run_in_executor(_pool(), decode, None if buf is None else buf.as_numpy_array(), ij, keys[ij])
 
-		await asyncio.gather(*(one(ij) for ij in coords))
+		await asyncio.gather(*(one(ij) for ij in keys))
 
 	sync(run())
 	return out

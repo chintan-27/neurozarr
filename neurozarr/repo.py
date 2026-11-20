@@ -40,7 +40,11 @@ from .writer import CodecConfig, ExistingPolicy, Writer, _clashes, _copy_node, c
 
 if TYPE_CHECKING:  # mne (and matplotlib/scipy under it) costs ~1 s to import: only where used
 	import mne  # type: ignore[import-untyped]  # mne ships no type information
+	from concurrent.futures import Future
+
+	from .access import AccessLog, Recorded
 	from .chain import Aliases, Selection
+	from .plan import ReadPlan
 	from .query import Expr
 
 
@@ -212,6 +216,12 @@ class Repo:
 		self.index_cache = not state.is_local(target)
 		self._removed_subjects: set[str] = set()
 		self._pending_aliases: dict[str, Any] | None = None  # aliases set but not yet committed
+		# read plans note what they read in a local log (access.py); NEUROZARR_ACCESS_LOG=0 turns it off
+		self.log_access = os.environ.get("NEUROZARR_ACCESS_LOG", "1") != "0"
+		self.prefetch = 0  # chunks a plan's load() fetches ahead, by chunk rank (0: none)
+		self._access_log: "AccessLog | None" = None
+		self._recorders: list[list[dict[str, Any]]] = []
+		self._geometry: dict[str | None, tuple[dict[str, int], dict[str, str]]] = {}
 		# subjects an interrupted commit already committed but never published, by id:
 		# (snapshot, its index) -- from the local journal; the next commit publishes them
 		self._journal: dict[str, tuple[str, bytes | None]] = {}
@@ -1459,6 +1469,119 @@ class Repo:
 		from .chain import Selection
 		return Selection.root(self)
 
+	# ---- what is read (access.py)
+
+	@property
+	def access_log(self) -> "AccessLog | None":
+		"""This machine's log of what read plans read from this store (None: turned off)."""
+		if not self.log_access:
+			return None
+		if self._access_log is None:
+			from .access import AccessLog, log_path
+			self._access_log = AccessLog(log_path(nzindex._disk_dir(), self.target))
+		return self._access_log
+
+	def _accessed(self, plan: "ReadPlan") -> None:
+		"""A plan is being read: note it in the log and in any recording in progress."""
+		log = self.access_log
+		if log is not None:
+			log.note(plan.keys(), plan.version, plan.label)
+		for plans in self._recorders:
+			plans.append(plan.record())
+
+	@contextmanager
+	def record(self) -> Iterator["Recorded"]:
+		"""Note every read plan run inside the block, to save and replay later::
+
+			with repo.record() as reads:
+				...                         # plans load as usual
+			reads.save("reads.json")        # then repo.replay("reads.json") fetches them ahead
+		"""
+		from .access import Recorded
+		plans: list[dict[str, Any]] = []
+		self._recorders.append(plans)
+		try:
+			yield Recorded(plans)
+		finally:
+			self._recorders.remove(plans)
+
+	def replay(self, source: "str | os.PathLike[str] | Recorded | ReadPlan") -> dict[str, Any]:
+		"""Fetch and decode every chunk recorded reads read (a file from ``plan.save`` or
+		``record().save``, a recording, or a plan), ahead of reading them -- into this
+		process's chunk cache. Returns what it fetched."""
+		import json
+		import time
+		from .plan import ReadPlan
+		if isinstance(source, ReadPlan):
+			plans = [source.record()]
+		elif hasattr(source, "plans"):
+			plans = list(getattr(source, "plans"))
+		else:
+			with open(source) as f:
+				plans = json.load(f)["plans"]
+		started = time.perf_counter()
+		chunks = 0
+		for plan in plans:
+			for path, coords in plan["chunks"].items():
+				chunks += len(self._fetch_chunks(path, [tuple(c) for c in coords], plan.get("version")))
+		return {"plans": len(plans), "chunks": chunks, "seconds": time.perf_counter() - started}
+
+	def _fetch_chunks(self, path: str, coords: list[Any], version: str | None) -> dict[Any, Any]:
+		"""Some chunks of a recording's data, decoded (and so cached)."""
+		from . import read as nzread
+		found = self._direct_recording(path, version)
+		codec = None if found is None else nzread.codec_of(found["array"])
+		if found is not None and codec is not None:
+			document = found["array"]
+			grid = document["chunk_grid"]["configuration"]["chunk_shape"]
+			return nzread.decode_refs(found["repo"], found["refs"], coords, codec, np.dtype(document["data_type"]),
+									  (int(grid[0]), int(grid[1])), tuple(document["shape"]), document.get("fill_value", 0))
+		return nzread.decode_chunks(self.get(path, version).array, coords)
+
+	def _layout_index(self, version: str | None) -> tuple[dict[str, int], dict[str, str]]:
+		"""For chunk rank, from the catalog: each recording's number of time chunks, and
+		its peer -- the recording at the same place under the next subject."""
+		if version not in self._geometry:
+			found = self.query(_recordings_only(), version=version)
+			counts: dict[str, int] = {}
+			for part in found._parts:
+				table, rows = part[0], part[1]
+				for path, shape, chunks in zip(table.values("path", rows), table.values("shape", rows),
+											   table.values("chunks", rows)):
+					if shape and chunks and str(shape).count("x") == 1:
+						counts[path] = -(-int(str(shape).split("x")[1]) // int(str(chunks).split("x")[1]))
+			by_place: dict[str, list[str]] = {}
+			for path in sorted(counts):
+				by_place.setdefault(path.split("/", 1)[-1], []).append(path)
+			peers = {a: b for paths in by_place.values() for a, b in zip(paths, paths[1:])}
+			self._geometry[version] = (counts, peers)
+		return self._geometry[version]
+
+	def chunk_rank(self, seed: "list[tuple[str, int, int]] | ReadPlan", version: str | None = None) -> dict[Any, float]:
+		"""Chunks ranked by how likely they are read after ``seed`` (chunks, or a plan's):
+		what the log learned, and the data's structure. See :mod:`neurozarr.access`."""
+		from .access import rank
+		from .plan import ReadPlan
+		keys = seed.keys() if isinstance(seed, ReadPlan) else list(seed)
+		counts, peers = self._layout_index(seed.version if isinstance(seed, ReadPlan) else version)
+		log = self.access_log
+		learned = log.links(keys) if log is not None else {}
+		return rank(keys, learned, counts.get, peers.get)
+
+	def _prefetch_after(self, plan: "ReadPlan", count: int) -> "Future[Any]":
+		"""In the background: fetch the ``count`` chunks chunk rank puts first after this plan."""
+		taken = set(plan.keys())
+
+		def run() -> int:
+			ranked = [k for k in self.chunk_rank(plan) if k not in taken][:count]
+			by_recording: dict[str, list[tuple[int, int]]] = {}
+			for path, i, j in ranked:
+				by_recording.setdefault(path, []).append((i, j))
+			for path, coords in by_recording.items():
+				self._fetch_chunks(path, coords, plan.version)
+			return len(ranked)
+		return _background().submit(run)
+
 	@property
 	def aliases(self) -> "Aliases":
 		"""This dataset's declared field names: ``repo.aliases.set(subject.age, "AgeAtScan")``."""
@@ -2343,6 +2466,22 @@ def _rebuilt_at_publish(path: str) -> bool:
 	"""Dataset nodes a publish recomputes from the latest version: the root (manifest)
 	and the index. Both sides writing them is not a clash."""
 	return path in ("/", f"/{nzindex.INDEX_GROUP}") or path.startswith(f"/{nzindex.INDEX_GROUP}/")
+
+
+_BACKGROUND: "ThreadPoolExecutor | None" = None
+
+
+def _background() -> "ThreadPoolExecutor":
+	"""One thread for prefetching, shared, started on first use."""
+	global _BACKGROUND
+	if _BACKGROUND is None:
+		_BACKGROUND = ThreadPoolExecutor(max_workers=1, thread_name_prefix="neurozarr-prefetch-ranked")
+	return _BACKGROUND
+
+
+def _recordings_only() -> Any:
+	from .query import Cmp
+	return Cmp("kind", "==", "recording")
 
 
 def _item_of(node_path: str) -> str:

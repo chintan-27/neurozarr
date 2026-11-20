@@ -251,6 +251,8 @@ repo.select.segments(segment.data.rms > 200 * uV).around(1 * s, 1 * s).load()
 repo.select.channels(channel.name == "Cz").read(tmin=0, tmax=60).load()
 ```
 
+What plans read is noted in a local log (this machine only; `NEUROZARR_ACCESS_LOG=0` turns it off): `repo.access_log.df()`. **Chunk rank** -- a random walk over chunks, along links learned from the log and the data's own structure (next chunk in time, same chunk of the next subject) -- ranks what is likely read next: `plan.load(prefetch=8)` fetches that much ahead in the background. `with repo.record() as reads: ...` then `reads.save("reads.json")` (or `plan.save(...)`) keeps a script's reads; `repo.replay("reads.json")` fetches them ahead, e.g. on a compute node before the job starts.
+
 Windows past a recording's ends are padded with NaN (`edges="clip"` or `"drop"` otherwise); `load()` refuses a result over half the machine's memory.
 
 Going down keeps the children of what was kept, going up keeps the parents with a kept child. Several conditions in one step must all hold; combine them with `&`, `|`, `~`. A field answers to its name in the source files (`subject.Age`) and to its BIDS name (`subject.age`); what neurozarr measured from the data is under `.data` (`recording.data.sfreq`, `channel.data.rms`). Declare a dataset's own names with `repo.aliases.set(subject.age, "age_months", unit="month")`. Conditions can also be written as text, with the same names: `repo.select.recordings("subject.age < 12 and recording.task == 'rest'")`.

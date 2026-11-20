@@ -1375,8 +1375,10 @@ class Selection:
 
 	def _plan(self, pieces: list["Piece"], layouts: dict[str, "Layout"], dtype: Any, edges: str) -> "ReadPlan":
 		from .plan import ReadPlan
+		label = " -> ".join(f"{level}s({text})" for level, _, text in self._steps)
 		return ReadPlan(pieces, layouts, dtype, edges, stored=lambda path: self._repo._data_refs(path, self._version),
-						direct=lambda path: self._repo._direct_recording(path, self._version))
+						direct=lambda path: self._repo._direct_recording(path, self._version), label=label,
+						version=self._version, hooks=self._repo)
 
 	def _infos(self, result: _Result) -> list[dict[str, Any]]:
 		"""One dict of fields per thing in ``result`` (its row of ``df``)."""
