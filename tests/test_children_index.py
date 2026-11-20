@@ -66,7 +66,7 @@ def test_channels_events_and_statistics_answer_like_reading_everything(tmp_path,
 		ch = row["_children"]["ch"]
 		assert ch["name"] == [c["name"] for c in want["channels"]]
 		for key in ("min", "max", "mean", "rms"):
-			assert np.allclose(ch[key], [c[key] for c in want["channels"]], rtol=1e-5, atol=1e-12), (path, key)
+			assert np.allclose(ch[f"data.{key}"], [c[key] for c in want["channels"]], rtol=1e-5, atol=1e-12), (path, key)
 		assert ch["status"] == [c["status"] for c in want["channels"]]
 		assert row["_children"]["ev"]["trial_type"] == [e["trial_type"] for e in want["events"]]
 
@@ -76,10 +76,10 @@ def test_channels_events_and_statistics_answer_like_reading_everything(tmp_path,
 	cases = {
 		"ch.status == 'bad'": lambda w: any(c["status"] == "bad" for c in w["channels"]),
 		"ev.trial_type == 'stop'": lambda w: any(e["trial_type"] == "stop" for e in w["events"]),
-		"ch.rms > 1e-4": lambda w: any(c["rms"] > 1e-4 for c in w["channels"]),
+		"ch.data.rms > 1e-4": lambda w: any(c["rms"] > 1e-4 for c in w["channels"]),
 		"ch.name == 'Cz' and ch.status == 'bad'": lambda w: any(c["name"] == "Cz" and c["status"] == "bad" for c in w["channels"]),
 		"ch.name == 'Fz' and ch.status == 'bad'": lambda w: False,  # same channel: Fz is never bad
-		"ch.max <= 7.1e-6 and ch.min >= 6.9e-6": lambda w: any(6.9e-6 <= c["min"] and c["max"] <= 7.1e-6 for c in w["channels"]),
+		"ch.data.max <= 7.1e-6 and ch.data.min >= 6.9e-6": lambda w: any(6.9e-6 <= c["min"] and c["max"] <= 7.1e-6 for c in w["channels"]),
 		"ch.status == 'bad' or ev.trial_type == 'stop'": lambda w: any(c["status"] == "bad" for c in w["channels"])
 		or any(e["trial_type"] == "stop" for e in w["events"]),
 		"not ch.status == 'bad'": lambda w: not any(c["status"] == "bad" for c in w["channels"]),
@@ -107,10 +107,10 @@ def test_a_correction_updates_the_statistics(tmp_path, bids):
 	view.write(values, start=0)
 	repo.commit("spike")
 	reader = Repo.open(store)
-	assert reader.query("ch.name == 'Fz' and ch.max > 5e-3").paths == ["sub-01/ses-1/eeg/task-rest"]
+	assert reader.query("ch.name == 'Fz' and ch.data.max > 5e-3").paths == ["sub-01/ses-1/eeg/task-rest"]
 	stored = reader.get("sub-01/ses-1/eeg/task-rest").data()[0]
 	row = next(r for r in reader._subject_table("sub-01").rows() if r["path"].endswith("task-rest"))
-	assert np.isclose(row["_children"]["ch"]["max"][0], stored[0].max())
+	assert np.isclose(row["_children"]["ch"]["data.max"][0], stored[0].max())
 
 
 def test_recordings_added_by_api_carry_annotation_events_and_statistics(tmp_path):
@@ -122,7 +122,7 @@ def test_recordings_added_by_api_carry_annotation_events_and_statistics(tmp_path
 	repo.create_subject("sub-1").add_visit("ses-1").add_recording(raw, task="rest")
 	repo.commit("one")
 	reader = Repo.open(store)
-	assert reader.query("ev.trial_type == 'spike' and ch.name == 'b' and ch.min >= 3e-4").paths \
+	assert reader.query("ev.trial_type == 'spike' and ch.name == 'b' and ch.data.min >= 3e-4").paths \
 		== ["sub-1/ses-1/ieeg/task-rest"]
 	assert reader.query("ev.trial_type == 'nope'").paths == []
 
@@ -135,13 +135,13 @@ def test_statistics_backfill_for_stores_written_without_them(tmp_path, bids, mon
 	repo.add(BidsReader(bids))
 	repo.commit("import")
 	monkeypatch.undo()
-	assert Repo.open(store).query("ch.rms > 0").paths == []  # no statistics yet: nothing matches
+	assert Repo.open(store).query("ch.data.rms > 0").paths == []  # no statistics yet: nothing matches
 	writer = Repo.open(store, mode="a")
 	assert writer.compute_statistics() == 20
 	writer.commit("statistics")
 	assert Repo.open(store, mode="a").compute_statistics() == 0  # all there now
 	truth = _truth(store)
-	assert Repo.open(store).query("ch.rms > 1e-4").paths == sorted(
+	assert Repo.open(store).query("ch.data.rms > 1e-4").paths == sorted(
 		p for p, w in truth.items() if any(c["rms"] > 1e-4 for c in w["channels"]))
 	assert Repo.open(store).query("ch.status == 'bad'").paths  # the channels.tsv join came along
 
@@ -180,8 +180,8 @@ def test_replacing_a_recording_keeps_sidecars_written_in_an_earlier_session(tmp_
 	reader = Repo.open(store)
 	row = next(r for r in reader._subject_table("sub-03").rows() if r["path"] == "sub-03/ses-1/eeg/task-rest")
 	assert row["_children"]["ch"]["status"] == ["good", "bad", "good"]  # channels.tsv, from the first session
-	assert row["_children"]["ch"]["max"] == pytest.approx([2e-6] * 3)  # statistics of the new data
-	assert reader.query("ch.status == 'bad' and ch.max < 3e-6").paths == ["sub-03/ses-1/eeg/task-rest"]
+	assert row["_children"]["ch"]["data.max"] == pytest.approx([2e-6] * 3)  # statistics of the new data
+	assert reader.query("ch.status == 'bad' and ch.data.max < 3e-6").paths == ["sub-03/ses-1/eeg/task-rest"]
 
 
 def test_channels_and_events_load_only_for_queries_that_name_them(tmp_path, bids, monkeypatch):

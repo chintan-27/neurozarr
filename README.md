@@ -210,6 +210,27 @@ for rec in repo.find(task="BrainSenseStream", acq="TD"):
     print(rec.path, rec.shape)
 ```
 
+### Selecting by subject, session, recording, channel and event
+
+`repo.select` chains steps, one level each, answered from the store's index without opening any recording:
+
+```python
+from neurozarr import subject, session, recording, channel, event
+from neurozarr.units import uV
+
+kids_rest = repo.select.subjects(subject.age < 12).recordings(recording.task == "rest")
+bad = repo.select.channels(channel.status == "bad", channel.data.rms > 80 * uV)   # the channels themselves
+repo.select.recordings(channel.any(channel.name == "Cz", channel.status == "bad"))  # one channel, both true
+repo.select.events(event.trial_type == "stop").subjects().recordings(task="rest")   # up, then down again
+repo.select.subjects(recording.count(recording.task == "rest") >= 2)
+
+len(kids_rest); kids_rest.ids; kids_rest.df          # no data read
+kids_rest.count(by=subject.sex); bad.stats(channel.data.rms); kids_rest.explain()
+for rec in kids_rest: ...                             # the usual recording views
+```
+
+Going down keeps the children of what was kept, going up keeps the parents with a kept child. Several conditions in one step must all hold; combine them with `&`, `|`, `~`. A field answers to its name in the source files (`subject.Age`) and to its BIDS name (`subject.age`); what neurozarr measured from the data is under `.data` (`recording.data.sfreq`, `channel.data.rms`). Declare a dataset's own names with `repo.aliases.set(subject.age, "age_months", unit="month")`. Conditions can also be written as text, with the same names: `repo.select.recordings("subject.age < 12 and recording.task == 'rest'")`.
+
 Recordings are stored as int16 with per-channel scale/offset; `.data()` and `.raw()` undo that for you, so what you read back matches the source to floating-point precision. Table columns keep their dtypes — numbers come back as numbers. `mne` annotations are stored as an events table and put back on the `Raw` when you read it.
 
 Typed nullable table columns are preserved with explicit masks. Other

@@ -17,6 +17,7 @@ tests presence.
 
 import ast
 import bisect
+import fnmatch
 from dataclasses import dataclass
 from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING, Any, cast
@@ -62,7 +63,26 @@ class Not:
 	part: Any
 
 
-Expr = Cmp | Exists | And | Or | Not
+@dataclass(frozen=True)
+class Quant:
+	"""A condition on a row's children (``family``: ``ch``, ``ev``): ``any`` / ``none`` /
+	``all`` of them match ``part``, or how many do compared by ``op`` with ``k``. Inside
+	``part``, a child's own columns keep their family prefix (``ch.name``); anything else
+	is about the row the children belong to."""
+	family: str
+	mode: str  # any, none, all, count
+	part: Any
+	op: str = ">"
+	k: int = 0
+
+
+@dataclass(frozen=True)
+class InSessions:
+	"""The row's session, ``(sub, ses)``, is one of these."""
+	keys: frozenset[tuple[str, str | None]]
+
+
+Expr = Cmp | Exists | And | Or | Not | Quant | InSessions
 
 
 def _column(node: ast.AST) -> str | None:
@@ -116,7 +136,7 @@ def _convert(node: ast.AST) -> Expr:
 	raise ValidationError(f"can't use {ast.unparse(node)!r} in a query")
 
 
-def parse(text: str | None = None, **kwargs: Any) -> Expr | None:
+def parse(text: "str | Expr | None" = None, **kwargs: Any) -> Expr | None:
 	"""Parse an expression and/or keyword filters into one expression.
 
 	Keywords compare for equality (``task="rest"``), or use a suffix: ``sfreq__ge=250``
@@ -124,7 +144,9 @@ def parse(text: str | None = None, **kwargs: Any) -> Expr | None:
 	(``participant__age__lt=40`` is ``participant.age < 40``).
 	"""
 	parts: list[Expr] = []
-	if text and text.strip():
+	if text is not None and not isinstance(text, str):  # already an expression
+		parts.append(text)
+	elif text and text.strip():
 		try:
 			tree = ast.parse(text, mode="eval")
 		except SyntaxError as exc:
@@ -140,14 +162,18 @@ def parse(text: str | None = None, **kwargs: Any) -> Expr | None:
 	return parts[0] if len(parts) == 1 else And(tuple(parts))
 
 
-def columns_of(expr: Expr | None) -> set[str]:
+def columns_of(expr: Expr | None, quantified: bool = True) -> set[str]:
 	if expr is None:
 		return set()
 	if isinstance(expr, (Cmp, Exists)):
 		return {expr.column}
+	if isinstance(expr, InSessions):
+		return {"sub", "ses"}
+	if isinstance(expr, Quant):
+		return columns_of(expr.part) if quantified else set()
 	if isinstance(expr, Not):
-		return columns_of(expr.part)
-	return set().union(*(columns_of(p) for p in expr.parts))
+		return columns_of(expr.part, quantified)
+	return set().union(*(columns_of(p, quantified) for p in expr.parts))
 
 
 # ---- row masks ---------------------------------------------------------------------
@@ -164,6 +190,14 @@ def _num_value(value: Any) -> float | None:
 
 
 def _cmp_mask(table: Table, column: str, op: str, value: Any) -> np.ndarray:
+	if op == "like":  # a wildcard pattern, matched against each distinct value's text
+		if table.kind_of(column) == "num":
+			col = table.num(column)
+			distinct = np.unique(col[~np.isnan(col)])
+			return np.isin(col, [v for v in distinct if fnmatch.fnmatchcase(_text(float(v)), value)])
+		codes, dictionary = table.codes(column)
+		wanted = [i for i, v in enumerate(dictionary) if fnmatch.fnmatchcase(v, value)]
+		return np.isin(codes, np.array(wanted, dtype=np.int32))
 	values = value if op in ("in", "not in") else (value,)
 	if table.kind_of(column) == "num":
 		numbers = [_num_value(v) for v in values]
@@ -208,6 +242,21 @@ def mask(expr: Expr | None, table: Table, subject: dict[str, Any] | None = None,
 	n = table.n
 	if expr is None:
 		return np.ones(n, dtype=bool)
+	if isinstance(expr, Quant):
+		child = child_mask(expr.part, table, expr.family, subject, participant)
+		if expr.mode == "all":  # every child matches: none fails
+			child = ~child
+		offsets = table.child_offsets(expr.family)
+		hits = np.concatenate([[0], np.cumsum(child, dtype=np.int64)])
+		count = hits[offsets[1:]] - hits[offsets[:-1]]
+		if expr.mode == "any":
+			return cast(np.ndarray, count > 0)
+		if expr.mode in ("none", "all"):
+			return cast(np.ndarray, count == 0)
+		return _compare(count, expr.op, expr.k)
+	if isinstance(expr, InSessions):
+		subs = [p.split("/", 1)[0] for p in table.paths]
+		return np.fromiter(((s, v) in expr.keys for s, v in zip(subs, table.values("ses"))), dtype=bool, count=n)
 	family = family_of(expr)
 	if isinstance(expr, Not):  # about the row: "not ch.status == 'bad'" is no bad channel
 		return ~mask(expr.part, table, subject, participant)
@@ -251,14 +300,42 @@ def mask(expr: Expr | None, table: Table, subject: dict[str, Any] | None = None,
 	return out
 
 
+def _compare(left: np.ndarray, op: str, right: Any) -> np.ndarray:
+	return cast(np.ndarray, {"==": left == right, "!=": left != right, "<": left < right, "<=": left <= right,
+							 ">": left > right, ">=": left >= right}[op])
+
+
+def child_mask(expr: Expr, table: Table, family: str, subject: dict[str, Any] | None = None,
+			   participant: "Callable[[Cmp | Exists], np.ndarray] | None" = None) -> np.ndarray:
+	"""Which child rows of ``family`` match: their own columns (``ch.name``) are compared
+	child by child; anything else is about the row and holds for all of its children."""
+	if expr is None:
+		return np.ones(int(table.child_offsets(family)[-1]), dtype=bool)
+	if isinstance(expr, (And, Or)):
+		parts = [child_mask(p, table, family, subject, participant) for p in expr.parts]
+		out = parts[0].copy()
+		for part in parts[1:]:
+			out = out & part if isinstance(expr, And) else out | part
+		return out
+	if isinstance(expr, Not):
+		return ~child_mask(expr.part, table, family, subject, participant)
+	if isinstance(expr, (Cmp, Exists)) and expr.column.startswith(family + "."):
+		return mask(_strip(expr, family), table.child(family))
+	offsets = table.child_offsets(family)
+	return np.repeat(mask(expr, table, subject, participant), np.diff(offsets))
+
+
 _MIXED = "\x00mixed"
 
 
 def family_of(expr: Expr) -> str | None:
 	"""The kind of child an expression is about (``ch``, ``ev``), None if it names no
 	child column, _MIXED if it names several kinds or children and rows together."""
-	families = {c.split(".", 1)[0] if c.split(".", 1)[0] in FAMILIES and "." in c else None for c in columns_of(expr)}
-	return families.pop() if len(families) == 1 else _MIXED
+	families = {c.split(".", 1)[0] if c.split(".", 1)[0] in FAMILIES and "." in c else None
+				for c in columns_of(expr, quantified=False)}
+	if _has(expr, (Quant, InSessions)):  # explicit conditions on the row's children or session
+		families.add(None)
+	return families.pop() if len(families) == 1 else None if not families else _MIXED
 
 
 def _strip(expr: Expr, family: str) -> Expr:
@@ -269,6 +346,7 @@ def _strip(expr: Expr, family: str) -> Expr:
 		return Exists(expr.column[len(family) + 1:])
 	if isinstance(expr, Not):
 		return Not(_strip(expr.part, family))
+	assert isinstance(expr, (And, Or))
 	return type(expr)(tuple(_strip(p, family) for p in expr.parts))
 
 
@@ -279,6 +357,8 @@ def _scalar_match(expr: "Cmp | Exists", value: Any) -> bool:
 		return value is not None
 	if value is None:
 		return False
+	if expr.op == "like":
+		return fnmatch.fnmatchcase(_text(value), expr.value)
 	targets = expr.value if expr.op in ("in", "not in") else (expr.value,)
 	mine, theirs = _num_value(value), [_num_value(t) for t in targets]
 	if mine is not None and all(t is not None for t in theirs):
@@ -303,7 +383,15 @@ def subject_values(summary: Summary, i: int, columns: set[str]) -> dict[str, Any
 
 def _exact(expr: Expr) -> bool:
 	"""Whether the summary answers this exactly (subject-level columns only)."""
-	return all(c == "sub" or c.startswith("participant.") for c in columns_of(expr))
+	return not _has(expr, (Quant, InSessions)) and all(c == "sub" or c.startswith("participant.") for c in columns_of(expr))
+
+
+def _has(expr: Any, kinds: tuple[type, ...]) -> bool:
+	if isinstance(expr, kinds):
+		return True
+	if isinstance(expr, Not):
+		return _has(expr.part, kinds)
+	return isinstance(expr, (And, Or)) and any(_has(p, kinds) for p in expr.parts)
 
 
 def prune(expr: Expr | None, summary: Summary) -> np.ndarray:
@@ -312,6 +400,12 @@ def prune(expr: Expr | None, summary: Summary) -> np.ndarray:
 	n = table.n
 	if expr is None:
 		return np.ones(n, dtype=bool)
+	if isinstance(expr, Quant):  # only "some child matches" says anything about the subject
+		zero_matches = bool(_compare(np.zeros(1), expr.op, expr.k)[0])
+		some = expr.mode == "any" or (expr.mode == "count" and not zero_matches)
+		return prune(expr.part, summary) if some else np.ones(n, dtype=bool)
+	if isinstance(expr, InSessions):
+		return _among(summary.subjects, {sub for sub, _ in expr.keys})
 	if _exact(expr):
 		return mask(_rename_sub(expr), table)
 	if isinstance(expr, And):
@@ -330,10 +424,10 @@ def prune(expr: Expr | None, summary: Summary) -> np.ndarray:
 		return summary.has_column(expr.column)
 	column, op, value = expr.column, expr.op, expr.value
 	values = value if op in ("in", "not in") else (value,)
-	if op in ("!=", "not in"):
+	if op in ("!=", "not in", "like"):
 		return summary.has_column(column)
 	if column == "path" and op in ("==", "in"):  # a path starts with its subject's id
-		return np.isin(np.array(summary.subjects, dtype=object), [str(v).split("/", 1)[0] for v in values])
+		return _among(summary.subjects, {str(v).split("/", 1)[0] for v in values})
 	lo, hi = table.num(f"zmin.{column}"), table.num(f"zmax.{column}")
 	numbers = [_num_value(v) for v in values]
 	zone = np.zeros(n, dtype=bool)
@@ -347,6 +441,11 @@ def prune(expr: Expr | None, summary: Summary) -> np.ndarray:
 	return zone | summary.has_column(column) & np.isnan(lo)  # ordering on text: keep any subject with it
 
 
+def _among(names: list[str], wanted: set[str]) -> np.ndarray:
+	# a set lookup each: np.isin on object arrays compares every pair (240 ms for 2,500 x 5,000)
+	return np.fromiter((name in wanted for name in names), dtype=bool, count=len(names))
+
+
 def _rename_sub(expr: Expr) -> Expr:
 	"""In the summary, a subject's id is its row's ``path``."""
 	if isinstance(expr, Cmp):
@@ -355,6 +454,7 @@ def _rename_sub(expr: Expr) -> Expr:
 		return Exists("path") if expr.column == "sub" else expr
 	if isinstance(expr, Not):
 		return Not(_rename_sub(expr.part))
+	assert isinstance(expr, (And, Or))
 	return type(expr)(tuple(_rename_sub(p) for p in expr.parts))
 
 
@@ -368,6 +468,10 @@ def show(expr: Expr | None) -> str:
 		return f"{expr.column} {expr.op} {expr.value!r}"
 	if isinstance(expr, Exists):
 		return f"exists({expr.column})"
+	if isinstance(expr, Quant):
+		return f"{expr.mode}({expr.family}, {show(expr.part)})" + (f" {expr.op} {expr.k}" if expr.mode == "count" else "")
+	if isinstance(expr, InSessions):
+		return f"session in <{len(expr.keys)} sessions>"
 	if isinstance(expr, Not):
 		return f"not ({show(expr.part)})"
 	joined = f" {'and' if isinstance(expr, And) else 'or'} ".join(

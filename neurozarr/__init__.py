@@ -51,6 +51,7 @@ _LAZY = {
 					 "reader_for", "register_format", "register_reader", "registered_formats"), "readers"),
 	**dict.fromkeys(("inspect_source", "inspect_store", "validate_source"), "validate"),
 	**dict.fromkeys(("export_bids", "verify"), "verify"),
+	**dict.fromkeys(("subject", "session", "recording", "channel", "event"), "chain"),
 }
 
 
@@ -70,6 +71,7 @@ if TYPE_CHECKING:
 	)
 	from .validate import inspect_source, inspect_store, validate_source
 	from .verify import export_bids, verify
+	from .chain import channel, event, recording, session, subject
 
 try:
 	__version__ = version("neurozarr")
@@ -89,4 +91,5 @@ __all__ = [
 	"NeurozarrError", "ValidationError", "SchemaVersionError", "StoreIntegrityError",
 	"WriteConflictError", "MergeConflictError", "UnsupportedFormatError",
 	"verify", "export_bids",
+	"subject", "session", "recording", "channel", "event",
 ]

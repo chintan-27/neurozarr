@@ -40,6 +40,8 @@ from .writer import CodecConfig, ExistingPolicy, Writer, _clashes, _copy_node, c
 
 if TYPE_CHECKING:  # mne (and matplotlib/scipy under it) costs ~1 s to import: only where used
 	import mne  # type: ignore[import-untyped]  # mne ships no type information
+	from .chain import Aliases, Selection
+	from .query import Expr
 
 
 # "Nothing has been committed here yet" is signalled by four different exception
@@ -209,6 +211,7 @@ class Repo:
 		# it only when the store is remote
 		self.index_cache = not state.is_local(target)
 		self._removed_subjects: set[str] = set()
+		self._pending_aliases: dict[str, Any] | None = None  # aliases set but not yet committed
 		# subjects an interrupted commit already committed but never published, by id:
 		# (snapshot, its index) -- from the local journal; the next commit publishes them
 		self._journal: dict[str, tuple[str, bytes | None]] = {}
@@ -1441,7 +1444,49 @@ class Repo:
 		filters.update({k: str(v) for k, v in entities.items()})
 		return self.query(kind="recording", version=version, **filters)
 
-	def query(self, expression: str | None = None, *, kind: str | None = None, version: str | None = None,
+	@property
+	def select(self) -> "Selection":
+		"""Start a chained selection, level by level, at the current version (or
+		``repo.select.at(version)``)::
+
+			repo.select.subjects(subject.age < 12).recordings(recording.task == "rest")
+
+		See :mod:`neurozarr.chain`."""
+		from .chain import Selection
+		return Selection.root(self)
+
+	@property
+	def aliases(self) -> "Aliases":
+		"""This dataset's declared field names: ``repo.aliases.set(subject.age, "AgeAtScan")``."""
+		from .chain import Aliases
+		return Aliases(self)
+
+	def _subject_headers(self, version: str | None) -> dict[str, dict[str, Any]]:
+		"""Every subject's index header (its sessions and their attributes), from the packed
+		index where it is current, else from the subject's own index."""
+		summary = self._summary(version)
+		if summary is None:
+			return {}
+		digests = dict(zip(summary.subjects, summary.table.values("digest")))
+		out: dict[str, dict[str, Any]] = {}
+		info = summary.table.header.get("packed") or {}
+		for delta in (True, False):
+			where = (info.get("delta") or {}) if delta else info
+			packed = self._packed(version, delta) if where else None
+			if packed is None:
+				continue
+			for sub, entry in packed.packed_subjects().items():
+				if sub not in out and where["subjects"].get(sub) == digests.get(sub):
+					out[sub] = entry["header"]
+		rest = [s for s in summary.subjects if s not in out]
+		self._prefetch(rest, version)
+		for sub in rest:
+			table = self._subject_table(sub, version)
+			if table is not None:
+				out[sub] = table.header
+		return out
+
+	def query(self, expression: "str | Expr | None" = None, *, kind: str | None = None, version: str | None = None,
 			  include_staged: bool = False, **filters: Any) -> QueryResult:
 		"""Find items by their identifiers and metadata, from the index.
 

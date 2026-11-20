@@ -141,7 +141,7 @@ def _channel_columns(meta: dict[str, Any]) -> dict[str, list[Any]]:
 		for key in STATS:
 			values = stats.get(key)
 			if isinstance(values, list) and len(values) == len(names):
-				out[key] = values
+				out[f"data.{key}"] = values  # measured, so never confused with a channels.tsv column
 	return out
 
 
