@@ -1484,6 +1484,38 @@ class Repo:
 					return found
 		return cast("tuple[np.ndarray, float] | None", self.get(path, version).window_stats())
 
+	def _direct_recording(self, path: str, version: str | None) -> "dict[str, Any] | None":
+		"""What reading a recording's chunks takes, from the subject's snapshot file alone
+		(local stores): its attrs, its data array's zarr.json and chunk refs. Opening it
+		through zarr instead cost ~10 ms a recording, 90% of a plan over small ones."""
+		sub_id, _, rel = path.partition("/")
+		manifest = self._manifest(version)
+		repo_dir = direct.local_repo(self.target, sub_id)
+		if manifest is None or repo_dir is None or sub_id not in manifest.subject_snapshots:
+			return None
+		snapshot = manifest.subject_snapshots[sub_id]
+		try:
+			attrs = direct.node_attrs(repo_dir, snapshot, f"/{rel}")
+			document = direct.node_json(repo_dir, snapshot, f"/{rel}/data")
+			refs = direct.array_refs(repo_dir, snapshot, f"/{rel}/data")
+		except direct.Unsupported:
+			return None
+		if attrs is None or document is None or refs is None:
+			return None
+		return {"repo": repo_dir, "attrs": attrs, "array": document, "refs": refs}
+
+	def _data_refs(self, path: str, version: str | None) -> "dict[tuple[int, ...], Any] | None":
+		"""Where each chunk of a recording's data is (local stores only; else None)."""
+		sub_id, _, rel = path.partition("/")
+		manifest = self._manifest(version)
+		repo_dir = direct.local_repo(self.target, sub_id)
+		if manifest is None or repo_dir is None or sub_id not in manifest.subject_snapshots:
+			return None
+		try:
+			return direct.array_refs(repo_dir, manifest.subject_snapshots[sub_id], f"/{rel}/data")
+		except direct.Unsupported:
+			return None
+
 	def _subject_headers(self, version: str | None) -> dict[str, dict[str, Any]]:
 		"""Every subject's index header (its sessions and their attributes), from the packed
 		index where it is current, else from the subject's own index."""

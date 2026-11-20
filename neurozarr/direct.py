@@ -86,13 +86,19 @@ def branch_tip(repo: Path, branch: str) -> str:
 		raise Unsupported(f"{repo}: {exc}") from exc
 
 
-def node_attrs(repo: Path, snapshot_id: str, path: str) -> dict[str, Any] | None:
-	"""The zarr attributes of node ``path`` (None: no such node in this version)."""
+def node_json(repo: Path, snapshot_id: str, path: str) -> dict[str, Any] | None:
+	"""The zarr.json document of node ``path`` (None: no such node in this version)."""
 	try:
 		node = _snapshot(repo, snapshot_id).node(path)
-		return None if node is None else dict(json.loads(_need(node.raw(2))).get("attributes", {}))
+		return None if node is None else dict(json.loads(_need(node.raw(2))))
 	except Exception as exc:  # noqa: BLE001
 		raise Unsupported(f"{repo}/{path}: {exc}") from exc
+
+
+def node_attrs(repo: Path, snapshot_id: str, path: str) -> dict[str, Any] | None:
+	"""The zarr attributes of node ``path`` (None: no such node in this version)."""
+	document = node_json(repo, snapshot_id, path)
+	return None if document is None else dict(document.get("attributes", {}))
 
 
 def blob(repo: Path, snapshot_id: str, path: str) -> bytes | None:
@@ -121,9 +127,9 @@ def blob(repo: Path, snapshot_id: str, path: str) -> bytes | None:
 		raise Unsupported(f"{repo}/{path}: {exc}") from exc
 
 
-def chunk_reader(store: Any, path: str) -> "Callable[[tuple[int, ...]], bytes | None] | None":
-	"""A function from chunk index to the chunk's stored bytes (None: never written), or
-	None when this array's chunks can't be found here."""
+def chunk_refs(store: Any, path: str) -> "tuple[Path, dict[tuple[int, ...], Chunk]] | None":
+	"""Where each chunk of an array is: (repository, chunk index -> (file, offset, length)
+	or the bytes of an inline chunk), or None when its chunks can't be found here."""
 	repo = getattr(store, _ATTR, None)
 	if repo is None:
 		return None
@@ -135,10 +141,34 @@ def chunk_reader(store: Any, path: str) -> "Callable[[tuple[int, ...]], bytes | 
 		node = snap.node("/" + path.strip("/"))
 		if node is None:
 			return None
-		refs = _refs(repo, snap, node)
+		return repo, _refs(repo, snap, node)
 	except Exception as exc:  # noqa: BLE001 -- an unreadable layout means "use Icechunk"
 		logger.debug("direct chunk path unavailable for %s: %s", path, exc)
 		return None
+
+
+def array_refs(repo: Path, snapshot_id: str, path: str) -> "dict[tuple[int, ...], Chunk] | None":
+	"""Where each chunk of the array at ``path`` is, in one version (None: no such node)."""
+	try:
+		snap = _snapshot(repo, snapshot_id)
+		node = snap.node(path)
+		return None if node is None else _refs(repo, snap, node)
+	except Exception as exc:  # noqa: BLE001
+		raise Unsupported(f"{repo}/{path}: {exc}") from exc
+
+
+def read_ref(repo: Path, ref: "Chunk | None") -> bytes | None:
+	"""A chunk's stored bytes, from its ref (None: never written)."""
+	return _read(repo, ref)
+
+
+def chunk_reader(store: Any, path: str) -> "Callable[[tuple[int, ...]], bytes | None] | None":
+	"""A function from chunk index to the chunk's stored bytes (None: never written), or
+	None when this array's chunks can't be found here."""
+	found = chunk_refs(store, path)
+	if found is None:
+		return None
+	repo, refs = found
 	return lambda index: _read(repo, refs.get(index))
 
 

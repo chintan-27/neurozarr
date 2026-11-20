@@ -38,6 +38,7 @@ from .units import UNITS, Hz, Quantity, Unit, V, s, year
 if TYPE_CHECKING:
 	import pandas as pd
 
+	from .plan import Layout, Piece, ReadPlan
 	from .repo import Repo
 
 LEVELS = ("subject", "session", "recording", "channel", "event", "window", "segment")
@@ -1285,6 +1286,96 @@ class Selection:
 		""":meth:`to_df` with the original names."""
 		return self.to_df()
 
+	# ---- reading
+
+	def read(self, tmin: Any = None, tmax: Any = None, picks: Any = None, *, dtype: Any = None,
+			 edges: str = "pad", missing: str = "nan") -> "ReadPlan":
+		"""A plan to read these recordings (or channels) from ``tmin`` to ``tmax`` (seconds,
+		or ``10 * s``; default all of it), ``picks`` channels by name or index (recordings
+		only). Nothing is read until ``.load()``; ``.explain()`` says what it would take."""
+		result = self._run()[0]
+		if result.level not in ("recording", "channel"):
+			raise ValidationError(f"read() is for recordings and channels; for {result.level}s use around()")
+		if result.level == "channel" and picks is not None:
+			raise ValidationError("these are channels already: picks is for recordings")
+		layouts, owners = self._layouts(result)
+		pieces = []
+		for key, path, info in zip(result.keys, owners, self._infos(result)):
+			layout = layouts.get(path)
+			if layout is None:
+				continue
+			start = 0 if tmin is None else round(_seconds(tmin) * layout.sfreq)
+			stop = layout.shape[1] if tmax is None else round(_seconds(tmax) * layout.sfreq)
+			rows = [key[1]] if result.level == "channel" else _picks(layout, picks, missing)
+			pieces.append(_piece(layout, rows, start, max(start, stop), info))
+		return self._plan(pieces, layouts, dtype, edges)
+
+	def around(self, before: Any, after: Any, picks: Any = None, *, dtype: Any = None, edges: str = "pad",
+			   missing: str = "nan") -> "ReadPlan":
+		"""A plan to read around each event (from ``before`` to ``after`` its onset: ``-0.2 * s,
+		0.8 * s``), segment or window (``before`` its start to ``after`` its end). Channels:
+		``picks`` by name or index; default a segment's own channel, else all of them."""
+		result = self._run()[0]
+		if result.level not in ("event", "segment", "window"):
+			raise ValidationError(f"around() is for events, segments and windows; for {result.level}s use read()")
+		lo, hi = _seconds(before), _seconds(after)
+		if result.level == "event":
+			anchors = [(t, t) for t in self._column_values(result, "ev.onset")]
+		else:
+			anchors = list(zip(result.frame["win.start"].tolist(), result.frame["win.stop"].tolist())) \
+				if result.frame is not None else []
+		layouts, owners = self._layouts(result)
+		pieces = []
+		for key, path, info, (first, last) in zip(result.keys, owners, self._infos(result), anchors):
+			layout = layouts.get(path)
+			if layout is None or first is None:
+				continue
+			start = round((float(first) + lo) * layout.sfreq)
+			stop = start + round((float(last) - float(first) + hi - lo) * layout.sfreq)
+			rows = [key[1]] if result.level == "segment" and picks is None else _picks(layout, picks, missing)
+			pieces.append(_piece(layout, rows, start, max(start, stop), info))
+		return self._plan(pieces, layouts, dtype, edges)
+
+	def _plan(self, pieces: list["Piece"], layouts: dict[str, "Layout"], dtype: Any, edges: str) -> "ReadPlan":
+		from .plan import ReadPlan
+		return ReadPlan(pieces, layouts, dtype, edges, stored=lambda path: self._repo._data_refs(path, self._version),
+						direct=lambda path: self._repo._direct_recording(path, self._version))
+
+	def _infos(self, result: _Result) -> list[dict[str, Any]]:
+		"""One dict of fields per thing in ``result`` (its row of ``df``)."""
+		frame = self.to_df()
+		if result.level == "recording":
+			frame = frame.rename(columns={"path": "recording"})
+		return cast("list[dict[str, Any]]", frame.to_dict("records"))
+
+	def _layouts(self, result: _Result) -> "tuple[dict[str, Layout], list[str]]":
+		"""The catalog's description of each recording ``result`` touches, and each thing's recording."""
+		from .plan import Layout
+		layouts: dict[str, Layout] = {}
+		owners: list[str] = []
+		family = {"channel": "ch", "event": "ev", "segment": "ch"}.get(result.level)
+		for part, idx in result.chunks:
+			table = part[0]
+			rows = idx if family is None else np.asarray(np.searchsorted(table.child_offsets(family), idx, side="right")) - 1
+			for row in rows.tolist():
+				path = table.paths[row]
+				owners.append(path)
+				if path in layouts:
+					continue
+				one = np.array([row])
+				shape, chunks, dtype = (table.values(c, one)[0] for c in ("shape", "chunks", "dtype"))
+				sfreq, nbytes = table.num("sfreq")[row], table.num("nbytes")[row]
+				if not (shape and chunks and dtype) or not np.isfinite(sfreq) or str(shape).count("x") != 1:
+					continue  # not a 2-D recording with a sampling rate: nothing to plan
+				offsets = table.child_offsets("ch")
+				names = tuple(str(n) for n in table.child("ch").values("name", np.arange(offsets[row], offsets[row + 1])))
+				layouts[path] = Layout(
+					path, cast("tuple[int, int]", tuple(map(int, str(shape).split("x")))),
+					cast("tuple[int, int]", tuple(map(int, str(chunks).split("x")))), float(sfreq),
+					np.dtype(str(dtype)).itemsize, int(nbytes) if np.isfinite(nbytes) else 0, names,
+					_opener(result.view_of, path))
+		return layouts, owners
+
 	def spans(self) -> "pd.DataFrame":
 		"""Windows (or one channel's segments) that follow each other, merged into time
 		intervals: recording, (channel,) start, stop, and how many windows each spans."""
@@ -1335,6 +1426,44 @@ class Selection:
 		if not self._steps:
 			return "<Selection: pick a level>"
 		return f"<Selection {' -> '.join(f'{level}s' for level, _, _ in self._steps)}>"
+
+
+def _opener(view_of: Any, path: str) -> Callable[[], Any]:
+	return lambda: view_of(path.split("/", 1)[0], path, "recording")
+
+
+def _seconds(value: Any) -> float:
+	if isinstance(value, Quantity):
+		if value.dim != "s":
+			raise ValidationError(f"expected a time, got {value!r}")
+		return value.si
+	if isinstance(value, (int, float)) and not isinstance(value, bool):
+		return float(value)
+	raise ValidationError(f"expected seconds, got {value!r}")
+
+
+def _picks(layout: "Layout", picks: Any, missing: str) -> list[int | None]:
+	"""Channel picks -> each one's row in this recording (None: it has no such channel)."""
+	if picks is None:
+		return list(range(layout.shape[0]))
+	rows: list[int | None] = []
+	for pick in [picks] if isinstance(picks, (str, int)) else list(picks):
+		if isinstance(pick, int) and not isinstance(pick, bool):
+			row: int | None = pick if -layout.shape[0] <= pick < layout.shape[0] else None
+			row = None if row is None else row % layout.shape[0]
+		else:
+			row = layout.names.index(str(pick)) if str(pick) in layout.names else None
+		if row is None and missing == "error":
+			raise ValidationError(f"{layout.path} has no channel {pick!r}")
+		rows.append(row)
+	return rows
+
+
+def _piece(layout: "Layout", rows: list[int | None], start: int, stop: int, info: dict[str, Any]) -> "Piece":
+	from .plan import Piece
+	names = [layout.names[r] if r is not None and r < len(layout.names) else (str(r) if r is not None else None)
+			 for r in rows]
+	return Piece(layout.path, rows, start, stop, {**info, "recording": layout.path, "channels": names})
 
 
 def _holds(q: Q, counts: np.ndarray) -> np.ndarray:

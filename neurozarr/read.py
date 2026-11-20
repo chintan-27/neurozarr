@@ -150,6 +150,131 @@ def _block(array: zarr.Array, lo: int, hi: int, span: slice) -> np.ndarray:
 	return out
 
 
+# Decoded chunks, shared by read plans: keyed by where the chunk's bytes are in the
+# repository (its file is named by content), so a version that kept a chunk hits it and
+# one that changed it can't.
+_CHUNK_CACHE: "OrderedDict[Any, np.ndarray]" = OrderedDict()
+_CHUNK_CACHE_BYTES = 256 * 1024 * 1024
+_cache_lock = threading.Lock()
+_cached_bytes = 0
+
+
+def _remember(key: Any, chunk: np.ndarray) -> None:
+	global _cached_bytes
+	with _cache_lock:
+		if key in _CHUNK_CACHE or chunk.nbytes > _CHUNK_CACHE_BYTES:
+			return
+		_CHUNK_CACHE[key] = chunk
+		_cached_bytes += chunk.nbytes
+		while _cached_bytes > _CHUNK_CACHE_BYTES:
+			_, old = _CHUNK_CACHE.popitem(last=False)
+			_cached_bytes -= old.nbytes
+
+
+def _recall(key: Any) -> np.ndarray | None:
+	with _cache_lock:
+		chunk = _CHUNK_CACHE.get(key)
+		if chunk is not None:
+			_CHUNK_CACHE.move_to_end(key)
+		return chunk
+
+
+def chunk_layout(array: zarr.Array) -> "dict[tuple[int, ...], Any] | None":
+	"""Where each stored chunk of ``array`` is (see direct.chunk_refs), when it is local."""
+	found = direct.chunk_refs(array.store_path.store, array.store_path.path)
+	return None if found is None else found[1]
+
+
+def codec_of(document: dict[str, Any]) -> Any:
+	"""The numcodecs decoder for an array's zarr.json, if it is stored the way the writer
+	stores data -- little-endian bytes through one Blosc or Zstd -- else None."""
+	codecs = document.get("codecs") or []
+	if document.get("zarr_format") != 3 or len(codecs) != 2 or codecs[0].get("name") != "bytes" \
+			or (codecs[0].get("configuration") or {}).get("endian", "little") != "little" or sys.byteorder != "little":
+		return None
+	if codecs[1].get("name") == "blosc":
+		return _NcBlosc()
+	if codecs[1].get("name") == "zstd" and not (codecs[1].get("configuration") or {}).get("checksum"):
+		return _NcZstd()
+	return None
+
+
+def decode_refs(repo: Any, refs: "dict[tuple[int, ...], Any]", coords: "list[tuple[int, int]]", codec: Any,
+				dtype: Any, chunks: tuple[int, int], shape: tuple[int, ...], fill: Any) -> "dict[tuple[int, int], np.ndarray]":
+	"""Chunks of a 2-D array read straight from a local repository's files, by their refs
+	(see direct.chunk_refs): each decoded once, concurrently, through the shared cache."""
+	(cr, ct), (rows, cols) = chunks, shape
+	out: dict[tuple[int, int], np.ndarray] = {}
+
+	def decode(ij: tuple[int, int], ref: Any, key: Any) -> None:
+		raw = direct.read_ref(repo, ref)
+		chunk = np.empty((cr, ct), dtype=dtype)
+		if raw is None:
+			chunk[...] = fill
+		else:
+			codec.decode(raw, out=chunk)
+		piece = chunk[:min(cr, rows - ij[0] * cr), :min(ct, cols - ij[1] * ct)]
+		out[ij] = piece
+		if key is not None:
+			_remember(key, piece)
+
+	todo = []
+	for ij in coords:
+		ref = refs.get(ij)
+		key = (str(repo), ref) if isinstance(ref, tuple) else None
+		hit = None if key is None else _recall(key)
+		if hit is not None:
+			out[ij] = hit
+		else:
+			todo.append((ij, ref, key))
+	list(_pool().map(lambda job: decode(*job), todo))
+	return out
+
+
+def decode_chunks(array: zarr.Array, coords: "list[tuple[int, int]]") -> "dict[tuple[int, int], np.ndarray]":
+	"""These chunks of a 2-D array, each decoded once into an array of its own (cut to the
+	array's edge), fetched and decoded concurrently: from the shared cache, the local
+	repository's files, or the store."""
+	cr, ct = array.chunks
+	rows, cols = array.shape
+
+	def cut(i: int, j: int, chunk: np.ndarray) -> np.ndarray:
+		return chunk[:min(cr, rows - i * cr), :min(ct, cols - j * ct)]
+	codec = _direct_codec(array)
+	if codec is None:  # zarr decodes anything else
+		return {(i, j): np.asarray(array[i * cr:(i + 1) * cr, j * ct:(j + 1) * ct]) for i, j in coords}
+	found = direct.chunk_refs(array.store_path.store, array.store_path.path)
+	if found is not None:
+		return decode_refs(found[0], found[1], coords, codec, array.dtype, (cr, ct), array.shape, array.fill_value)
+	out: dict[tuple[int, int], np.ndarray] = {}
+
+	def decode(raw: Any, ij: tuple[int, int], key: Any) -> None:
+		chunk = np.empty((cr, ct), dtype=array.dtype)
+		if raw is None:
+			chunk[...] = array.fill_value
+		else:
+			codec.decode(raw, out=chunk)
+		out[ij] = cut(*ij, chunk)
+	store, base = array.store_path.store, array.store_path.path
+	encode = cast(ArrayV3Metadata, array.metadata).chunk_key_encoding.encode_chunk_key
+
+	async def run() -> None:
+		loop = asyncio.get_running_loop()
+		gate = asyncio.Semaphore(_FETCH)
+		proto = default_buffer_prototype()
+
+		async def one(ij: tuple[int, int]) -> None:
+			key = encode(ij)
+			async with gate:
+				buf = await store.get(f"{base}/{key}" if base else key, proto)
+			await loop.run_in_executor(_pool(), decode, None if buf is None else buf.as_numpy_array(), ij, None)
+
+		await asyncio.gather(*(one(ij) for ij in coords))
+
+	sync(run())
+	return out
+
+
 def _array(node: zarr.Group, name: str) -> zarr.Array:
 	"""Fetch a child the store's layout guarantees is an array.
 
