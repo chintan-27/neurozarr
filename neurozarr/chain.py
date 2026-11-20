@@ -769,7 +769,7 @@ class Selection:
 	@classmethod
 	def root(cls, repo: "Repo", version: str | None = None) -> "Selection":
 		try:  # pinned: a commit between two steps can't mix versions
-			pinned: str | None = repo.resolve(version)
+			pinned: str | None = repo._pin(version)
 		except Exception:  # nothing committed yet
 			pinned = version
 		return cls(repo, pinned, Resolver(repo, pinned, staged=version is None))
@@ -1344,7 +1344,10 @@ class Selection:
 		def load(item: tuple[Part, int]) -> "tuple[np.ndarray, float] | None":
 			part, row = item
 			return self._repo._window_stats(part[0].paths[row], self._version)
-		if len(rows) < 2:
+		from . import direct
+		# locally the work is Python parsing a snapshot and attrs: threads only fought over the
+		# GIL (16 threads 421 ms, one 378 ms, 700 recordings); remotely they overlap the waits
+		if len(rows) < 2 or direct.local_repo(self._repo.target, "_dataset") is not None:
 			return [load(r) for r in rows]
 		with ThreadPoolExecutor(max_workers=min(16, len(rows))) as pool:
 			return list(pool.map(load, rows))

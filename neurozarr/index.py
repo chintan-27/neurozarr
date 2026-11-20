@@ -28,10 +28,16 @@ import struct
 from pathlib import Path
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from typing import Any, Callable, Iterable, cast
+from typing import TYPE_CHECKING, Any, Callable, Iterable, cast
 
 import numpy as np
-import zarr
+
+from ._lazy import lazy
+
+if TYPE_CHECKING:  # loaded on first use (see _lazy.py)
+	import zarr
+else:
+	zarr = lazy('zarr')
 
 from .read import ArrayView, ExternalFileView, RecordingView, TableView, _table_df, owns_items, views_at, views_in
 

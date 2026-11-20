@@ -1,15 +1,21 @@
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, TypeAlias
+from typing import TYPE_CHECKING, Any, TypeAlias
 from urllib.parse import urlparse
 
-import icechunk
+
+from ._lazy import lazy
+
+if TYPE_CHECKING:  # loaded on first use (see _lazy.py)
+	import icechunk
+else:
+	icechunk = lazy('icechunk')
 
 from .constraints import DATASET_REPO, validate_segment
 from .errors import ValidationError
 
-StorageFactory: TypeAlias = Callable[[str], icechunk.Storage]
-StorageTarget: TypeAlias = str | Path | icechunk.Storage | StorageFactory
+StorageFactory: TypeAlias = "Callable[[str], icechunk.Storage]"
+StorageTarget: TypeAlias = "str | Path | icechunk.Storage | StorageFactory"
 
 # One in-memory Storage per logical path, so a memory:// store can be reopened
 # within a process (icechunk.in_memory_storage() makes a fresh empty one each call).

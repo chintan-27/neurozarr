@@ -18,10 +18,18 @@ from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_compl
 from types import SimpleNamespace
 import pickle
 
-import icechunk
 import numpy as np
-import pandas as pd
-import zarr
+
+from ._lazy import lazy
+
+if TYPE_CHECKING:  # loaded on first use (see _lazy.py)
+	import icechunk
+	import pandas as pd
+	import zarr
+else:
+	icechunk = lazy('icechunk')
+	pd = lazy('pandas')
+	zarr = lazy('zarr')
 
 from .constraints import DATASET_REPO
 from .entities import Entities
@@ -52,12 +60,11 @@ if TYPE_CHECKING:  # mne (and matplotlib/scipy under it) costs ~1 s to import: o
 # types across icechunk and zarr. Every path that probes the _dataset repo must
 # accept all of them: two paths disagreeing about this set is what made a freshly
 # created store look like a legacy one.
-_NO_COMMITTED_ROOT = (
-	icechunk.RefNotFoundError,
-	icechunk.SnapshotNotFoundError,
-	icechunk.RepositoryNotFoundError,
-	zarr.errors.GroupNotFoundError,
-)
+def _no_committed_root(*also: type[BaseException]) -> tuple[type[BaseException], ...]:
+	"""The exceptions meaning "nothing committed here yet" (and ``also``) -- a function:
+	Icechunk and zarr load on first use, see _lazy.py."""
+	return (icechunk.RefNotFoundError, icechunk.SnapshotNotFoundError, icechunk.RepositoryNotFoundError,
+			zarr.errors.GroupNotFoundError, *also)
 
 
 def _is_raw(payload: Any) -> bool:
@@ -261,7 +268,8 @@ class Repo:
 			set_verbosity(logging.INFO)
 		self = cls.__new__(cls)
 		self._init(target, codec, mode, storage_options)
-		if not self._repo_exists("_dataset"):
+		# a local store: its branch tip read from the repository's files, Icechunk not opened
+		if self._direct_dataset(None) is None and not self._repo_exists("_dataset"):
 			raise FileNotFoundError(f"no neurozarr store exists at {self.target}")
 		manifest = self._manifest()
 		if manifest is None and mode == "a":
@@ -354,7 +362,7 @@ class Repo:
 				# (holding its `subjects` attr); a store we just created has not.
 				try:
 					self._dataset_root()
-				except _NO_COMMITTED_ROOT:
+				except _no_committed_root():
 					pass
 				else:
 					raise SchemaVersionError("legacy store must be migrated before it can be modified")
@@ -470,6 +478,7 @@ class Repo:
 		if fresh or version not in self._snapshot_cache:
 			try:
 				snapshot: str | None = direct.branch_tip(repo_dir, self._branch) if version is None \
+					else version if _is_snapshot_id(version) and (repo_dir / "snapshots" / version).is_file() \
 					else self.resolve(version)
 			except (direct.Unsupported, ValueError, icechunk.IcechunkError):
 				snapshot = None
@@ -489,7 +498,7 @@ class Repo:
 				logger.debug("reading the dataset root through Icechunk: %s", exc)
 		try:
 			root = self._fetch_dataset_root(version) if fresh else self._dataset_root(version)
-		except _NO_COMMITTED_ROOT:
+		except _no_committed_root():
 			return None
 		return root.attrs.asdict()
 
@@ -500,7 +509,7 @@ class Repo:
 		return self._root_cache[key]
 
 	def _fetch_manifest(self, version: str | None = None) -> StoreManifest | None:
-		if not self._repo_exists("_dataset"):
+		if self._direct_dataset(version, fresh=True) is None and not self._repo_exists("_dataset"):
 			return None
 		attrs = self._dataset_attrs(version, fresh=True)
 		value = None if attrs is None else attrs.get(MANIFEST_ATTR)
@@ -895,7 +904,7 @@ class Repo:
 		try:
 			root = self._fetch_dataset_root(version) if fresh else self._dataset_root(version)
 			node = root[f"{nzindex.INDEX_GROUP}/{name}"]
-		except (*_NO_COMMITTED_ROOT, KeyError, icechunk.IcechunkError):
+		except _no_committed_root(KeyError, icechunk.IcechunkError):
 			return None
 		return np.asarray(cast(zarr.Array, node)[...]).tobytes()
 
@@ -907,7 +916,7 @@ class Repo:
 	def _summary(self, version: str | None = None) -> "nzindex.Summary | None":
 		if version not in self._summary_cache:
 			if version is None and self._seen_tip is None and self._manifest() is not None:
-				self._seen_tip = self._icechunk_repo("_dataset").lookup_branch(self._branch)
+				self._seen_tip = self._branch_tip()
 			blob = self._blob(nzindex.SUMMARY, version)
 			self._summary_cache[version] = None if blob is None else nzindex.Summary(nzindex.Table.decode(blob))
 		return self._summary_cache[version]
@@ -997,7 +1006,7 @@ class Repo:
 		bool
 			Whether there was anything new.
 		"""
-		tip = self._icechunk_repo("_dataset").lookup_branch(self._branch)
+		tip = self._branch_tip()
 		if tip == self._seen_tip:
 			return False
 		self._seen_tip = tip
@@ -1108,7 +1117,7 @@ class Repo:
 		pending_attrs = dataset_writer.root.attrs.asdict()
 		try:
 			committed_attrs = self._fetch_dataset_root().attrs.asdict()
-		except (*_NO_COMMITTED_ROOT, icechunk.IcechunkError, KeyError):
+		except _no_committed_root(icechunk.IcechunkError, KeyError):
 			committed_attrs = {}
 		user_changes = {
 			key: value for key, value in pending_attrs.items()
@@ -1213,7 +1222,7 @@ class Repo:
 			raise FileNotFoundError(f"no neurozarr store exists at {self.target}")
 		try:
 			raw = self._fetch_dataset_root().attrs.asdict().get(MANIFEST_ATTR)
-		except _NO_COMMITTED_ROOT:
+		except _no_committed_root():
 			raw = None
 		old = cast("dict[str, Any] | None", raw)
 		if old is not None and old.get("schema_version") == SCHEMA_VERSION:
@@ -1639,6 +1648,17 @@ class Repo:
 		except direct.Unsupported:
 			return None
 
+	def _branch_tip(self) -> str:
+		"""The current branch's latest version, read fresh (from the repository's files when local)."""
+		found = self._direct_dataset(None, fresh=True)
+		return found[1] if found is not None else self._icechunk_repo("_dataset").lookup_branch(self._branch)
+
+	def _pin(self, version: str | None) -> str:
+		"""The snapshot id ``version`` names (None: the branch tip) -- from the repository's
+		files when local, without opening Icechunk."""
+		found = self._direct_dataset(version)
+		return found[1] if found is not None else self.resolve(version)
+
 	def _subject_headers(self, version: str | None) -> dict[str, dict[str, Any]]:
 		"""Every subject's index header (its sessions and their attributes), from the packed
 		index where it is current, else from the subject's own index."""
@@ -1805,7 +1825,7 @@ class Repo:
 				node = self.root_of(sub_id, version)[rel]
 				group = node if isinstance(node, zarr.Group) else None
 				data = group.get("data") if group is not None else None
-			except (KeyError, *_NO_COMMITTED_ROOT, icechunk.IcechunkError):
+			except _no_committed_root(KeyError, icechunk.IcechunkError):
 				group, data = None, None
 			if group is not None and isinstance(data, zarr.Array):
 				view = RecordingView(group, parse_entities(rel.rsplit("/", 1)[-1]), path, self._write_back())
@@ -2482,6 +2502,11 @@ def _background() -> "ThreadPoolExecutor":
 def _recordings_only() -> Any:
 	from .query import Cmp
 	return Cmp("kind", "==", "recording")
+
+
+def _is_snapshot_id(name: str) -> bool:
+	"""Whether ``name`` is written like a full snapshot id (20 characters, Crockford base32)."""
+	return len(name) == 20 and all(c in "0123456789ABCDEFGHJKMNPQRSTVWXYZ" for c in name)
 
 
 def _item_of(node_path: str) -> str:

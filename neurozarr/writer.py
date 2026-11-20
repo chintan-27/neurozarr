@@ -8,11 +8,19 @@ from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterator, cast
 
-import icechunk
 import numpy as np
-import pandas as pd
-import zarr
-from zarr.core.buffer import default_buffer_prototype
+
+from ._lazy import lazy
+
+if TYPE_CHECKING:  # loaded on first use (see _lazy.py)
+	import icechunk
+	import pandas as pd
+	import zarr
+	import zarr.core.buffer
+else:
+	icechunk = lazy('icechunk')
+	pd = lazy('pandas')
+	zarr = lazy('zarr')
 
 from . import util
 from .codecs import CodecPlan
@@ -967,7 +975,7 @@ class Writer:
 		that wrote it, the last one winning a key -- as consecutive ``add_attrs`` would.
 		"""
 		self._flush()
-		prototype = default_buffer_prototype()
+		prototype = zarr.core.buffer.default_buffer_prototype()
 		# node documents first, parents before children, then chunks: icechunk takes a
 		# chunk only for an array it already has (a key the worker rewrote moved to the
 		# end of its dict, so write order alone is no guarantee)

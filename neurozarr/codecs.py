@@ -40,11 +40,19 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from itertools import islice
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
-from numcodecs import Blosc  # type: ignore[import-untyped]
-from zarr.codecs import BloscCodec, ZstdCodec
+
+from ._lazy import lazy
+
+if TYPE_CHECKING:  # loaded on first use (see _lazy.py)
+	import numcodecs  # type: ignore[import-untyped]
+	import zarr
+	import zarr.codecs
+else:
+	numcodecs = lazy('numcodecs')
+	zarr = lazy('zarr')
 
 from .errors import ValidationError
 from .items import Array, Item, Recording, Table
@@ -53,7 +61,9 @@ OPTIMIZE = ("speed", "balanced", "size")
 PROBE_LEVELS = (0, 1, 2, 3, 4)
 Shuffle = Literal["noshuffle", "shuffle", "bitshuffle"]
 _SHUFFLES: tuple[Shuffle, ...] = ("noshuffle", "shuffle", "bitshuffle")
-_BLOSC_SHUFFLE = {"noshuffle": Blosc.NOSHUFFLE, "shuffle": Blosc.SHUFFLE, "bitshuffle": Blosc.BITSHUFFLE}
+def _blosc_shuffle(name: str) -> int:
+	return {"noshuffle": numcodecs.Blosc.NOSHUFFLE, "shuffle": numcodecs.Blosc.SHUFFLE,
+			"bitshuffle": numcodecs.Blosc.BITSHUFFLE}[name]
 # compressor and level per optimize -- from the 52-config sweep: lz4 writes ~2x and
 # reads ~1.5x faster than zstd-1; zstd-5 is within a few % of zstd-9's size at
 # 10-40x its write speed; zstd-9 (Blosc's top level) is the smallest core codec.
@@ -81,14 +91,14 @@ def check_plan_options(optimize: str, probe_level: int) -> None:
 
 
 def _blosc(cname: Literal["lz4", "zstd"], level: int, shuffle: Shuffle, itemsize: int) -> list[Any]:
-	return [BloscCodec(cname=cname, clevel=level, shuffle=shuffle, typesize=itemsize)]
+	return [zarr.codecs.BloscCodec(cname=cname, clevel=level, shuffle=shuffle, typesize=itemsize)]
 
 
 def _stored_bytes(sample: np.ndarray, cname: str, level: int, shuffle: Shuffle) -> int:
 	# the chunk's compressed size, encoded directly: a throwaway zarr array per probe
 	# cost ~25 event-loop round trips each and was half of a small dataset's ingest.
-	# zarr's BloscCodec wraps this same numcodecs Blosc on the little-endian bytes.
-	codec = Blosc(cname=cname, clevel=level, shuffle=_BLOSC_SHUFFLE[shuffle])
+	# zarr's zarr.codecs.BloscCodec wraps this same numcodecs Blosc on the little-endian bytes.
+	codec = numcodecs.Blosc(cname=cname, clevel=level, shuffle=_blosc_shuffle(shuffle))
 	return len(codec.encode(np.ascontiguousarray(sample, dtype=sample.dtype.newbyteorder("<"))))
 
 
@@ -104,7 +114,7 @@ def probe(sample: np.ndarray, optimize: str = "balanced") -> tuple[list[Any], di
 	"""
 	check_plan_options(optimize, 2)
 	if sample.dtype.kind in "OSUT":
-		return [ZstdCodec(level=_ZSTD_LEVEL[optimize])], {}
+		return [zarr.codecs.ZstdCodec(level=_ZSTD_LEVEL[optimize])], {}
 	cname, level = _PROBE[optimize]
 	sizes: dict[str, int] = {mode: _stored_bytes(sample, cname, level, mode) for mode in _SHUFFLES}
 	if optimize in _FAST_LEVEL:
@@ -164,7 +174,7 @@ class CodecPlan:
 		if self.probe_level == 0:
 			return "auto"
 		if _unprobed(item_type, dtype):
-			return [ZstdCodec(level=_ZSTD_LEVEL[self.optimize])]
+			return [zarr.codecs.ZstdCodec(level=_ZSTD_LEVEL[self.optimize])]
 		if self.probe_level == 4 and sample is not None:
 			return probe(sample(), self.optimize)[0]
 		cname, level = _WRITE[self.optimize]

@@ -10,7 +10,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterator, Protocol
 
 import numpy as np
-import pandas as pd
+
+from ._lazy import lazy
+
+if TYPE_CHECKING:  # loaded on first use (see _lazy.py)
+	import pandas as pd
+else:
+	pd = lazy('pandas')
 
 from .entities import Entities
 from .constraints import validate_metadata, validate_segment
@@ -60,7 +66,7 @@ class Table:
 	"""
 	entities: Entities
 	name: str
-	df: pd.DataFrame
+	df: "pd.DataFrame"
 	meta: dict[str, Any] = field(default_factory=dict)
 	prefix: tuple[str, ...] = ()
 

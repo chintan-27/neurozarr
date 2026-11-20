@@ -8,21 +8,29 @@ import hashlib
 import math
 from pathlib import Path
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit, urlunsplit
 
-import icechunk
 import numpy as np
-import pandas as pd
-import zarr
 
-from zarr.codecs import BloscCodec
-from zarr.core.array import AsyncArray
-from zarr.core.buffer import default_buffer_prototype
-from zarr.storage._utils import _normalize_byte_range_index
-from zarr.core.group import AsyncGroup, GroupMetadata
-from zarr.core.metadata.v3 import ArrayV3Metadata
-from zarr.storage import MemoryStore
+
+from ._lazy import lazy
+
+if TYPE_CHECKING:  # loaded on first use (see _lazy.py)
+	import icechunk
+	import pandas as pd
+	import zarr
+	import zarr.codecs
+	import zarr.core.array
+	import zarr.core.buffer
+	import zarr.storage._utils
+	import zarr.core.group
+	import zarr.core.metadata.v3
+	import zarr.storage
+else:
+	icechunk = lazy('icechunk')
+	pd = lazy('pandas')
+	zarr = lazy('zarr')
 
 from .errors import ValidationError
 
@@ -185,11 +193,12 @@ def table_arrays(df: pd.DataFrame) -> tuple[list[tuple[str, np.ndarray]], list[d
 # (0.4-0.5 ms per item). The metadata comes from zarr's own classes and an array's from
 # a zarr-created template, so what lands is what zarr would have written; only nodes
 # known not to exist yet go this way.
-# ponytail: builds zarr's AsyncGroup/AsyncArray from metadata directly (public classes,
+# ponytail: builds zarr's zarr.core.group.AsyncGroup/zarr.core.array.AsyncArray from metadata directly (public classes,
 # undocumented constructors); revisit if zarr adds a bulk or low-overhead create API.
 # ---------------------------------------------------------------------------
 
-_PROTO = default_buffer_prototype()
+def _proto() -> Any:
+	return zarr.core.buffer.default_buffer_prototype()
 _ARRAY_TEMPLATES: dict[str, dict[str, Any]] = {}
 
 
@@ -200,28 +209,28 @@ def _codec_key(codecs: Any) -> Any:
 
 
 def array_metadata(shape: tuple[int, ...], dtype: Any, chunks: tuple[int, ...], filters: Any,
-				   compressors: Any) -> ArrayV3Metadata:
+				   compressors: Any) -> zarr.core.metadata.v3.ArrayV3Metadata:
 	"""The metadata zarr.create_array would write for this array, without its overhead."""
 	key = json.dumps([np.dtype(dtype).str, len(shape), _codec_key(filters), _codec_key(compressors)])
 	template = _ARRAY_TEMPLATES.get(key)
 	if template is None:
 		ones = (1,) * len(shape)
-		template = zarr.create_array(MemoryStore(), shape=ones, chunks=ones, dtype=dtype, filters=filters,
+		template = zarr.create_array(zarr.storage.MemoryStore(), shape=ones, chunks=ones, dtype=dtype, filters=filters,
 									 compressors=compressors).metadata.to_dict()
 		_ARRAY_TEMPLATES[key] = template
-	return ArrayV3Metadata.from_dict({**template, "shape": list(shape),
+	return zarr.core.metadata.v3.ArrayV3Metadata.from_dict({**template, "shape": list(shape),
 									  "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": list(chunks)}}})
 
 
-def group_node(parent: AsyncGroup, name: str, attributes: dict[str, Any] | None = None) -> tuple[str, Any, AsyncGroup]:
+def group_node(parent: zarr.core.group.AsyncGroup, name: str, attributes: dict[str, Any] | None = None) -> tuple[str, Any, zarr.core.group.AsyncGroup]:
 	"""(store key, zarr.json bytes, group) for a new group -- nothing written yet, so a
 	writer can batch many new nodes into one store call (see :func:`set_many`)."""
-	metadata = GroupMetadata(attributes=attributes or {})
+	metadata = zarr.core.group.GroupMetadata(attributes=attributes or {})
 	path = parent.store_path / name
-	return f"{path.path}/zarr.json", metadata.to_buffer_dict(_PROTO)["zarr.json"], AsyncGroup(metadata, path)
+	return f"{path.path}/zarr.json", metadata.to_buffer_dict(_proto())["zarr.json"], zarr.core.group.AsyncGroup(metadata, path)
 
 
-async def new_group_async(parent: AsyncGroup, name: str, attributes: dict[str, Any] | None = None) -> AsyncGroup:
+async def new_group_async(parent: zarr.core.group.AsyncGroup, name: str, attributes: dict[str, Any] | None = None) -> zarr.core.group.AsyncGroup:
 	"""Create a group the caller knows doesn't exist yet."""
 	key, document, group = group_node(parent, name, attributes)
 	await parent.store_path.store.set(key, document)
@@ -243,14 +252,14 @@ async def set_many(store: Any, items: list[tuple[str, Any]]) -> None:
 		await store.set(key, value)
 
 
-def _blosc_encoder(metadata: ArrayV3Metadata) -> Any:
+def _blosc_encoder(metadata: zarr.core.metadata.v3.ArrayV3Metadata) -> Any:
 	"""numcodecs Blosc giving byte-identical chunks to this array's codec chain, if the
 	chain is just bytes + one Blosc codec; else None (zarr's own pipeline encodes)."""
 	from numcodecs import Blosc  # type: ignore[import-untyped]
 	codecs = metadata.codecs
-	if len(codecs) != 2 or not isinstance(codecs[1], BloscCodec):
+	if len(codecs) != 2 or not isinstance(codecs[1], zarr.codecs.BloscCodec):
 		return None
-	if len(codecs) != 2 or not isinstance(codecs[1], BloscCodec) or metadata.dtype.to_native_dtype().kind not in "biuf":
+	if len(codecs) != 2 or not isinstance(codecs[1], zarr.codecs.BloscCodec) or metadata.dtype.to_native_dtype().kind not in "biuf":
 		return None
 	blosc = codecs[1]
 	shuffle = {"noshuffle": Blosc.NOSHUFFLE, "shuffle": Blosc.SHUFFLE, "bitshuffle": Blosc.BITSHUFFLE}[
@@ -264,14 +273,14 @@ def _blosc_encoder(metadata: ArrayV3Metadata) -> Any:
 				 blocksize=blosc.blocksize), np.dtype(f"u{typesize}")
 
 
-async def new_array_async(group: AsyncGroup, name: str, metadata: ArrayV3Metadata) -> AsyncArray[Any]:
+async def new_array_async(group: zarr.core.group.AsyncGroup, name: str, metadata: zarr.core.metadata.v3.ArrayV3Metadata) -> zarr.core.array.AsyncArray[Any]:
 	"""Create an array the caller knows doesn't exist yet; fill it with write_block_async."""
 	path = group.store_path / name
-	await (path / "zarr.json").set(metadata.to_buffer_dict(_PROTO)["zarr.json"])
-	return AsyncArray(metadata, path)
+	await (path / "zarr.json").set(metadata.to_buffer_dict(_proto())["zarr.json"])
+	return zarr.core.array.AsyncArray(metadata, path)
 
 
-async def write_block_async(array: AsyncArray[Any], start: int, block: np.ndarray, encoder: Any,
+async def write_block_async(array: zarr.core.array.AsyncArray[Any], start: int, block: np.ndarray, encoder: Any,
 							row: int = 0) -> None:
 	"""Write ``block`` at ``start`` along the last axis, one whole chunk along it (the last
 	may be short). A first axis wider than its chunk (a wide recording's channel blocks) is
@@ -301,7 +310,7 @@ async def write_block_async(array: AsyncArray[Any], start: int, block: np.ndarra
 	# and this loop never is, so it compressed on one core (27 ms vs 7 ms a 3 MB chunk);
 	# its encode releases the GIL, so chunks in flight together compress in parallel
 	encoded = await asyncio.to_thread(blosc.encode, raw.view(unit))
-	await (array.store_path / key).set(_PROTO.buffer.from_bytes(encoded))
+	await (array.store_path / key).set(_proto().buffer.from_bytes(encoded))
 
 
 def cpu_count() -> int:
@@ -313,7 +322,7 @@ def cpu_count() -> int:
 		return os.cpu_count() or 1
 
 
-async def write_blocks_async(array: AsyncArray[Any], blocks: Iterable[tuple[int, int, np.ndarray]],
+async def write_blocks_async(array: zarr.core.array.AsyncArray[Any], blocks: Iterable[tuple[int, int, np.ndarray]],
 							 encoder: Any, ahead: int) -> None:
 	"""write_block_async for each ``(start, stop, block)``, up to ``ahead`` at once."""
 	inflight: set[asyncio.Task[None]] = set()
@@ -389,7 +398,7 @@ async def create_table_async(group: Any, name: str, df: pd.DataFrame,
 							 extra_attrs: dict[str, Any] | None = None,
 							 array_options: Callable[[np.ndarray], dict[str, Any]] | None = None,
 							 absent: bool = False) -> None:
-	""":func:`create_table` on a zarr ``AsyncGroup``, for writers batching several nodes
+	""":func:`create_table` on a zarr ``zarr.core.group.AsyncGroup``, for writers batching several nodes
 	into one round trip. The group, its attrs and every array go out together:
 	separate create_group, create_array and attrs calls each cost a zarr sync (~1-3 ms
 	on icechunk), and a typical sidecar table is a few hundred bytes."""
@@ -441,113 +450,124 @@ async def _listing(list_keys: Callable[[], Any]) -> Any:
 		return
 
 
-class OverlayStore(MemoryStore):
-	"""A store that keeps every write in memory over a read-only base store, which
-	reads fall through to. A parallel-ingest worker writes into one over its subject's
-	staged session, so it decides "does this exist?" exactly as a serial ingest would;
-	the parent then replays :meth:`written` and :attr:`deleted` (``Writer.replay``)."""
+def _overlay_class() -> type:
+	"""OverlayStore, defined on first use: it subclasses zarr's MemoryStore, and zarr loads on
+	first use (see _lazy.py); only parallel conversion needs it."""
+	class OverlayStore(zarr.storage.MemoryStore):
+		"""A store that keeps every write in memory over a read-only base store, which
+		reads fall through to. A parallel-ingest worker writes into one over its subject's
+		staged session, so it decides "does this exist?" exactly as a serial ingest would;
+		the parent then replays :meth:`written` and :attr:`deleted` (``Writer.replay``)."""
 
-	def __init__(self, base: Any, spill: Path | None = None) -> None:
-		super().__init__()
-		self._base = base
-		self.deleted: set[str] = set()  # base keys deleted here
-		# chunks go to this file as they are written, so a worker holds about one slab,
-		# not a whole recording's encoded bytes; node documents stay in memory
-		self._spill = spill
-		self._spill_file = open(spill, "wb") if spill is not None else None
-		self._spilled: dict[str, tuple[int, int]] = {}
+		def __init__(self, base: Any, spill: Path | None = None) -> None:
+			super().__init__()
+			self._base = base
+			self.deleted: set[str] = set()  # base keys deleted here
+			# chunks go to this file as they are written, so a worker holds about one slab,
+			# not a whole recording's encoded bytes; node documents stay in memory
+			self._spill = spill
+			self._spill_file = open(spill, "wb") if spill is not None else None
+			self._spilled: dict[str, tuple[int, int]] = {}
 
-	def __eq__(self, other: object) -> bool:
-		return self is other
+		def __eq__(self, other: object) -> bool:
+			return self is other
 
-	__hash__ = object.__hash__
+		__hash__ = object.__hash__
 
-	async def get(self, key: str, prototype: Any = None, byte_range: Any = None) -> Any:
-		if key in self._spilled:
-			value = (prototype or default_buffer_prototype()).buffer.from_bytes(self._read_spilled(key))
-			start, stop = _normalize_byte_range_index(value, byte_range)
-			return value[start:stop]
-		if key in self._store_dict:
-			return await super().get(key, prototype, byte_range)
-		if key in self.deleted:
-			return None
-		return await self._base.get(key, prototype or default_buffer_prototype(), byte_range)
+		async def get(self, key: str, prototype: Any = None, byte_range: Any = None) -> Any:
+			if key in self._spilled:
+				value = (prototype or zarr.core.buffer.default_buffer_prototype()).buffer.from_bytes(self._read_spilled(key))
+				start, stop = zarr.storage._utils._normalize_byte_range_index(value, byte_range)
+				return value[start:stop]
+			if key in self._store_dict:
+				return await super().get(key, prototype, byte_range)
+			if key in self.deleted:
+				return None
+			return await self._base.get(key, prototype or zarr.core.buffer.default_buffer_prototype(), byte_range)
 
-	async def exists(self, key: str) -> bool:
-		return key in self._store_dict or key in self._spilled or (key not in self.deleted and await self._base.exists(key))
+		async def exists(self, key: str) -> bool:
+			return key in self._store_dict or key in self._spilled or (key not in self.deleted and await self._base.exists(key))
 
-	async def set(self, key: str, value: Any, byte_range: Any = None) -> None:
-		self.deleted.discard(key)
-		if self._spill_file is not None and not key.endswith("zarr.json") and byte_range is None:
-			self._store_dict.pop(key, None)
-			data = value.to_bytes()
-			self._spilled[key] = (self._spill_file.tell(), len(data))  # a rewrite appends; the index moves
-			self._spill_file.write(data)
-			return
-		if key in self._spilled:  # a partial write into a spilled value: back into memory first
-			self._store_dict[key] = default_buffer_prototype().buffer.from_bytes(self._read_spilled(key))
-			del self._spilled[key]
-		await super().set(key, value, byte_range)
+		async def set(self, key: str, value: Any, byte_range: Any = None) -> None:
+			self.deleted.discard(key)
+			if self._spill_file is not None and not key.endswith("zarr.json") and byte_range is None:
+				self._store_dict.pop(key, None)
+				data = value.to_bytes()
+				self._spilled[key] = (self._spill_file.tell(), len(data))  # a rewrite appends; the index moves
+				self._spill_file.write(data)
+				return
+			if key in self._spilled:  # a partial write into a spilled value: back into memory first
+				self._store_dict[key] = zarr.core.buffer.default_buffer_prototype().buffer.from_bytes(self._read_spilled(key))
+				del self._spilled[key]
+			await super().set(key, value, byte_range)
 
-	def _read_spilled(self, key: str) -> bytes:
-		assert self._spill_file is not None and self._spill is not None
-		self._spill_file.flush()
-		offset, length = self._spilled[key]
-		with open(self._spill, "rb") as f:
-			f.seek(offset)
-			return f.read(length)
+		def _read_spilled(self, key: str) -> bytes:
+			assert self._spill_file is not None and self._spill is not None
+			self._spill_file.flush()
+			offset, length = self._spilled[key]
+			with open(self._spill, "rb") as f:
+				f.seek(offset)
+				return f.read(length)
 
-	async def set_if_not_exists(self, key: str, value: Any) -> None:
-		if not await self.exists(key):
-			await self.set(key, value)
+		async def set_if_not_exists(self, key: str, value: Any) -> None:
+			if not await self.exists(key):
+				await self.set(key, value)
 
-	async def delete(self, key: str) -> None:
-		self._spilled.pop(key, None)
-		await super().delete(key)
-		if await self._base.exists(key):
-			self.deleted.add(key)
+		async def delete(self, key: str) -> None:
+			self._spilled.pop(key, None)
+			await super().delete(key)
+			if await self._base.exists(key):
+				self.deleted.add(key)
 
-	async def list(self) -> Any:
-		async for key in self.list_prefix(""):
-			yield key
-
-	async def list_prefix(self, prefix: str) -> Any:
-		for key in [*self._store_dict, *self._spilled]:
-			if key.startswith(prefix):
-				yield key
-		async for key in _listing(lambda: self._base.list_prefix(prefix)):
-			if key not in self._store_dict and key not in self._spilled and key not in self.deleted:
+		async def list(self) -> Any:
+			async for key in self.list_prefix(""):
 				yield key
 
-	async def list_dir(self, prefix: str) -> Any:
-		names = {name async for name in super().list_dir(prefix)}
-		base = prefix.rstrip("/") + "/" if prefix.rstrip("/") else ""
-		names |= {key[len(base):].split("/")[0] for key in self._spilled if key.startswith(base)}
-		base = prefix.rstrip("/") + "/" if prefix.rstrip("/") else ""
-		# ponytail: a base child counts as deleted when its zarr.json is -- what zarr's
-		# node deletes leave behind; a store with stray non-node keys would need a scan
-		names |= {name async for name in _listing(lambda: self._base.list_dir(prefix))
-				  if f"{base}{name}/zarr.json" not in self.deleted}
-		for name in names:
-			yield name
+		async def list_prefix(self, prefix: str) -> Any:
+			for key in [*self._store_dict, *self._spilled]:
+				if key.startswith(prefix):
+					yield key
+			async for key in _listing(lambda: self._base.list_prefix(prefix)):
+				if key not in self._store_dict and key not in self._spilled and key not in self.deleted:
+					yield key
 
-	def written(self) -> dict[str, bytes]:
-		"""Every key written here."""
-		return {key: value.to_bytes() for key, value in self._store_dict.items()}
+		async def list_dir(self, prefix: str) -> Any:
+			names = {name async for name in super().list_dir(prefix)}
+			base = prefix.rstrip("/") + "/" if prefix.rstrip("/") else ""
+			names |= {key[len(base):].split("/")[0] for key in self._spilled if key.startswith(base)}
+			base = prefix.rstrip("/") + "/" if prefix.rstrip("/") else ""
+			# ponytail: a base child counts as deleted when its zarr.json is -- what zarr's
+			# node deletes leave behind; a store with stray non-node keys would need a scan
+			names |= {name async for name in _listing(lambda: self._base.list_dir(prefix))
+					  if f"{base}{name}/zarr.json" not in self.deleted}
+			for name in names:
+				yield name
 
-	def spill(self) -> "Spilled":
-		"""Every key written here, in the spill file (the chunks already are) -- what a
-		worker hands the parent, not :meth:`written`: a whole recording's bytes pickled
-		through a pipe took ~3x its size in the worker, and a worker killed mid-send left
-		the parent waiting forever on the rest of the message."""
-		assert self._spill_file is not None and self._spill is not None, "made without a spill file"
-		for key in list(self._store_dict):
-			data = self._store_dict.pop(key).to_bytes()
-			self._spilled[key] = (self._spill_file.tell(), len(data))
-			self._spill_file.write(data)
-		self._spill_file.close()
-		self._spill_file = None
-		return Spilled(self._spill, self._spilled)
+		def written(self) -> dict[str, bytes]:
+			"""Every key written here."""
+			return {key: value.to_bytes() for key, value in self._store_dict.items()}
+
+		def spill(self) -> "Spilled":
+			"""Every key written here, in the spill file (the chunks already are) -- what a
+			worker hands the parent, not :meth:`written`: a whole recording's bytes pickled
+			through a pipe took ~3x its size in the worker, and a worker killed mid-send left
+			the parent waiting forever on the rest of the message."""
+			assert self._spill_file is not None and self._spill is not None, "made without a spill file"
+			for key in list(self._store_dict):
+				data = self._store_dict.pop(key).to_bytes()
+				self._spilled[key] = (self._spill_file.tell(), len(data))
+				self._spill_file.write(data)
+			self._spill_file.close()
+			self._spill_file = None
+			return Spilled(self._spill, self._spilled)
+	return OverlayStore
+
+
+def __getattr__(name: str) -> Any:
+	if name == "OverlayStore":
+		globals()["OverlayStore"] = cls = _overlay_class()
+		return cls
+	raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 class Spilled(Mapping[str, bytes]):

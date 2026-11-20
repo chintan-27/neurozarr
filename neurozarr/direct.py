@@ -286,14 +286,22 @@ def _find(parent: _Table, field: int, key: bytes, key_of: Callable[[_Table], byt
 	return None
 
 
+_MISSING: Any = object()
+
+
 class _Snapshot:
 	def __init__(self, data: bytes, snapshot_id: str):
 		self.root = _root(data)
 		if _b32(_need(self.root.struct_bytes(0, 12))) != snapshot_id:
 			raise ValueError(f"snapshot {snapshot_id}: its id field does not match its name")
 
+		self._nodes: dict[str, _Table | None] = {}  # a file never changes: each lookup done once
+
 	def node(self, path: str) -> _Table | None:
-		return _find(self.root, 2, path.encode(), lambda t: t.raw(1))  # Snapshot.nodes, by path
+		found = self._nodes.get(path, _MISSING)
+		if found is _MISSING:
+			found = self._nodes[path] = _find(self.root, 2, path.encode(), lambda t: t.raw(1))  # Snapshot.nodes, by path
+		return cast("_Table | None", found)
 
 
 # Parsed files, by (repository, id): immutable, so never invalidated. One lock, so threads

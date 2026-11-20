@@ -19,10 +19,24 @@ following BIDS naming conventions -- a choice about the output, not a
 requirement on the input.
 """
 
+import os
+import sys
 from importlib.metadata import PackageNotFoundError, version
+from types import ModuleType
 from typing import TYPE_CHECKING, Any
 
-import icechunk
+from ._lazy import lazy
+
+# Icechunk's own Rust-side warnings (e.g. "LocalFileSystem storage is not safe for
+# concurrent commits") print regardless of RUST_LOG, and don't apply to how neurozarr uses
+# it -- each subject gets its own repository, so the concurrent-commit case it warns about
+# doesn't happen here. Icechunk reads ICECHUNK_LOG when it loads (a user's own setting
+# wins); if something imported it before neurozarr, set the filter directly.
+os.environ.setdefault("ICECHUNK_LOG", "error")
+if type(sys.modules.get("icechunk")) is ModuleType:  # imported, and loaded, before neurozarr
+	sys.modules["icechunk"].set_logs_filter(os.environ["ICECHUNK_LOG"])
+for _name in ("icechunk", "zarr", "pandas", "numcodecs"):  # loaded on first use (see _lazy.py)
+	lazy(_name)
 
 from .entities import Entities
 from .diagnostics import Severity, ValidationIssue, ValidationReport
@@ -37,12 +51,6 @@ from .repo import Repo, Subject, Visit
 from .storage import StorageFactory, StorageTarget, storage_from
 from .writer import CodecConfig, ExistingPolicy, Writer
 
-# Icechunk's own Rust-side warnings (e.g. "LocalFileSystem storage is not safe
-# for concurrent commits") print regardless of RUST_LOG, and don't apply to how
-# neurozarr uses it -- each subject already gets its own repository, so the
-# concurrent-commit case it's warning about doesn't happen here. Silenced once,
-# at import time, so using neurozarr never requires knowing icechunk exists.
-icechunk.set_logs_filter("error")
 
 # The readers (mne, and matplotlib/scipy under it: ~1 s), validation and export load on
 # first use: reading and searching a store needs none of them.

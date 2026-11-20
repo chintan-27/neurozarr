@@ -8,13 +8,17 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any, Callable, Iterator, NamedTuple, cast
 
 import numpy as np
-import pandas as pd
-import zarr
-from numcodecs import Blosc as _NcBlosc, Zstd as _NcZstd  # type: ignore[import-untyped]
-from zarr.codecs import BloscCodec, BytesCodec, ZstdCodec
-from zarr.core.buffer import default_buffer_prototype
-from zarr.core.metadata import ArrayV3Metadata
-from zarr.core.sync import sync
+
+from ._lazy import lazy
+
+if TYPE_CHECKING:  # loaded on first use (see _lazy.py)
+	import pandas as pd
+	import numcodecs  # type: ignore[import-untyped]
+	import zarr
+else:
+	pd = lazy('pandas')
+	numcodecs = lazy('numcodecs')
+	zarr = lazy('zarr')
 
 from . import direct, util
 from .entities import parse_entities
@@ -22,6 +26,10 @@ from .items import Attrs
 from .log import logger
 
 if TYPE_CHECKING:
+	import zarr.codecs  # the submodules: zarr loads them itself, on first use
+	import zarr.core.buffer
+	import zarr.core.metadata
+	import zarr.core.sync
 	import mne  # type: ignore[import-untyped]  # mne ships no type information
 
 
@@ -83,16 +91,16 @@ def _direct_codec(array: zarr.Array) -> Any:
 	"""A numcodecs decoder for a 2-D array stored the way the writer stores data --
 	little-endian bytes through one Blosc or Zstd -- or None (zarr reads anything else)."""
 	meta = array.metadata
-	if array.ndim != 2 or array.dtype.kind not in "biuf" or not isinstance(meta, ArrayV3Metadata):
+	if array.ndim != 2 or array.dtype.kind not in "biuf" or not isinstance(meta, zarr.core.metadata.ArrayV3Metadata):
 		return None
 	codecs = meta.codecs
-	if len(codecs) != 2 or not isinstance(codecs[0], BytesCodec) \
+	if len(codecs) != 2 or not isinstance(codecs[0], zarr.codecs.BytesCodec) \
 			or getattr(codecs[0].endian, "value", "little") != "little" or sys.byteorder != "little":
 		return None
-	if isinstance(codecs[1], BloscCodec):
-		return _NcBlosc()  # a Blosc frame says how it was compressed
-	if isinstance(codecs[1], ZstdCodec) and not codecs[1].checksum:
-		return _NcZstd()
+	if isinstance(codecs[1], zarr.codecs.BloscCodec):
+		return numcodecs.Blosc()  # a Blosc frame says how it was compressed
+	if isinstance(codecs[1], zarr.codecs.ZstdCodec) and not codecs[1].checksum:
+		return numcodecs.Zstd()
 	return None
 
 
@@ -105,7 +113,7 @@ def _block(array: zarr.Array, lo: int, hi: int, span: slice) -> np.ndarray:
 	cr, ct = array.chunks
 	out = np.empty((hi - lo, stop - start), dtype=array.dtype)
 	store, base = array.store_path.store, array.store_path.path
-	encode = cast(ArrayV3Metadata, array.metadata).chunk_key_encoding.encode_chunk_key
+	encode = cast(zarr.core.metadata.ArrayV3Metadata, array.metadata).chunk_key_encoding.encode_chunk_key
 	fill = array.fill_value
 
 	def place(raw: Any, i: int, j: int) -> None:
@@ -135,7 +143,7 @@ def _block(array: zarr.Array, lo: int, hi: int, span: slice) -> np.ndarray:
 	async def run() -> None:
 		loop = asyncio.get_running_loop()
 		gate = asyncio.Semaphore(_FETCH)
-		proto = default_buffer_prototype()
+		proto = zarr.core.buffer.default_buffer_prototype()
 
 		async def one(i: int, j: int) -> None:
 			key = encode((i, j))
@@ -146,7 +154,7 @@ def _block(array: zarr.Array, lo: int, hi: int, span: slice) -> np.ndarray:
 
 		await asyncio.gather(*(one(i, j) for i, j in coords))
 
-	sync(run())
+	zarr.core.sync.sync(run())
 	return out
 
 
@@ -193,9 +201,9 @@ def codec_of(document: dict[str, Any]) -> Any:
 			or (codecs[0].get("configuration") or {}).get("endian", "little") != "little" or sys.byteorder != "little":
 		return None
 	if codecs[1].get("name") == "blosc":
-		return _NcBlosc()
+		return numcodecs.Blosc()
 	if codecs[1].get("name") == "zstd" and not (codecs[1].get("configuration") or {}).get("checksum"):
-		return _NcZstd()
+		return numcodecs.Zstd()
 	return None
 
 
@@ -258,7 +266,7 @@ def decode_chunks(array: zarr.Array, coords: "list[tuple[int, int]]") -> "dict[t
 		if key is not None:
 			_remember(key, out[ij])
 	store, base = array.store_path.store, array.store_path.path
-	encode = cast(ArrayV3Metadata, array.metadata).chunk_key_encoding.encode_chunk_key
+	encode = cast(zarr.core.metadata.ArrayV3Metadata, array.metadata).chunk_key_encoding.encode_chunk_key
 	# a remote Icechunk session reads one snapshot: (snapshot, array, chunk) names the bytes
 	session = getattr(store, "session", None)  # read-only only: a writable one's chunks may be staged
 	snapshot = session.snapshot_id if session is not None and getattr(session, "read_only", False) else None
@@ -272,7 +280,7 @@ def decode_chunks(array: zarr.Array, coords: "list[tuple[int, int]]") -> "dict[t
 	async def run() -> None:
 		loop = asyncio.get_running_loop()
 		gate = asyncio.Semaphore(_FETCH)
-		proto = default_buffer_prototype()
+		proto = zarr.core.buffer.default_buffer_prototype()
 
 		async def one(ij: tuple[int, int]) -> None:
 			key = encode(ij)
@@ -282,7 +290,7 @@ def decode_chunks(array: zarr.Array, coords: "list[tuple[int, int]]") -> "dict[t
 
 		await asyncio.gather(*(one(ij) for ij in keys))
 
-	sync(run())
+	zarr.core.sync.sync(run())
 	return out
 
 
