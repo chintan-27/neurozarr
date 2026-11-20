@@ -21,10 +21,12 @@ from common import (Rec, Unsupported, fresh, matches, reader_for, resolve, save_
 
 NAME = "neurozarr"
 VERSIONING = "built in (Icechunk + dataset manifest)"
-OPTIONS = {"dtype", "chunk_samples", "codec", "workers", "optimize"}
+OPTIONS = {"dtype", "chunk_samples", "codec", "workers", "optimize", "stats_window"}
 # optimize: neurozarr's built-in preset ("speed", "balanced", "size"), the compressor and
 # level its per-dataset codec choice ("auto") writes with
-DEFAULTS = {"dtype": "int16", "chunk_samples": "auto", "codec": "auto", "workers": 1, "optimize": "balanced"}
+# stats_window: seconds per window of the per-channel statistics kept beside the data (0: none)
+DEFAULTS = {"dtype": "int16", "chunk_samples": "auto", "codec": "auto", "workers": 1, "optimize": "balanced",
+			"stats_window": 1.0}
 
 # Open repos, as a user's session holds them: a read-only one for reads, and a writable
 # one kept between correct()/edit_metadata() and commit(), where staged changes live.
@@ -63,7 +65,7 @@ def _view(repo: Any, rid: str, version: str | None = None) -> Any:
 def codec_config(config: dict[str, Any]) -> Any:
 	"""The config as neurozarr's CodecConfig (shared with setup 5, which must match it)."""
 	from neurozarr import CodecConfig
-	options: dict[str, Any] = {"dtype": config["dtype"]}
+	options: dict[str, Any] = {"dtype": config["dtype"], "stats_window_s": float(config.get("stats_window", 1.0))}
 	if config["chunk_samples"] != "auto":  # a sample count sets the chunk, not the byte target
 		options.update(max_chunk_samples=int(config["chunk_samples"]), chunk_target_bytes=1 << 40)
 	if config["codec"] != "auto":

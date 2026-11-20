@@ -26,6 +26,12 @@ For each input (by default every item of the sample's manifest.tsv) and each set
 6. crash       (skip with --no-crash) the correction + commit killed at several points (fresh copy of the store
                each time); then: does it open, and does the window read old, new, or
                something else
+7. select      neurozarr only (see select_step.py): seconds over an RMS threshold, seconds
+               with several such channels, a chained search and epochs around events --
+               each against doing the same by reading the data; after the version step,
+               the search diffed across versions and updated incrementally
+8. statscost   neurozarr only: the conversion again without per-second statistics, for
+               what keeping them costs
 
 Each step runs in a fresh process, so peak memory and timings are the step's own and a
 setup that crashes takes down only its own step. An operation a setup cannot do is
@@ -61,7 +67,7 @@ SETUPS = ["s1_neurozarr", "s2_bids_datalad", "s3_nwb_datalad", "s4_hdf5_datalad"
 TUNED: dict[str, dict[str, Any]] = {k: v for k, v in json.loads((HERE / "tuned.json").read_text()).items() if k[0] != "_"}
 RTOL = 1e-6  # relative to each recording's peak: float32 storage; exact formats score ~0
 SEED = 0
-STEPS = ("fidelity", "read", "search", "version", "crash")  # after convert, which always runs
+STEPS = ("fidelity", "read", "search", "select", "version", "crash", "statscost")  # after convert, which always runs
 CRASH_DELAYS = (0.0, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2)  # seconds after the commit starts
 
 
@@ -391,6 +397,12 @@ def run(setups: list[str], inputs: list[str], sample: Path, work: Path, out: Pat
 							for rep in range(reps):
 								emit(**base, step="read", op=op, rec=rid, cache=cache, rep=rep,
 									 **_safe(step_read, setup, str(source), str(store), rid, op, cache))
+				if "statscost" in steps and setup.startswith("s1_neurozarr"):
+					bare = store.parent / f"{store.name}@nostats"
+					plain = {**(mine or {}), "stats_window": 0}
+					emit(**base, step="statscost", op="convert without per-second statistics",
+						 **_safe(step_convert, setup, str(source), str(bare), plain, timeout=None))
+					_discard(bare)
 				if "search" in steps:
 					# by subject (every dataset has one), and by task where the recording names one
 					entities = _entities(targets[0][0])
@@ -399,13 +411,65 @@ def run(setups: list[str], inputs: list[str], sample: Path, work: Path, out: Pat
 						for rep in range(reps):
 							emit(**base, step="search", op=" ".join(f"{k}={v}" for k, v in query.items()), rep=rep,
 								 **_safe(step_search, setup, str(source), str(store), query))
+				limits = _select(setup, store, base, emit, reps) if "select" in steps else None
+				first = _safe(_latest_version, setup, str(store)) if limits else None
 				if "version" in steps:
 					versioned = _safe(step_version, setup, str(store), targets[0][0])
 					for result in versioned if isinstance(versioned, list) else [versioned]:
 						emit(**base, step="version", rec=targets[0][0], **result)
+				if limits and isinstance(first, str) and "version" in steps:
+					import select_step
+					caches = store.parent / f"{store.name}@results"
+					for how in ("diff", "incremental"):
+						emit(**base, step="select", op=how, **_safe(select_step.versions, setup, str(store), limits, how,
+																	   str(caches), first))
 				if crash and "crash" in steps:
 					_crash(setup, store, targets[0][0], base, emit)
 				_discard(store)
+
+
+def _latest_version(setup: str, store: str) -> str:
+	return str(_setup(setup).versions(Path(store))[0])
+
+
+def _select(setup: str, store: Path, base: dict[str, Any], emit: Callable[..., None], reps: int) -> dict[str, Any] | None:
+	"""The select step (select_step.py); returns its thresholds, or None if unsupported."""
+	sys.path.insert(0, str(HERE))
+	import select_step
+	limits = _safe(select_step.thresholds, setup, str(store))
+	emit(**base, step="select", op="thresholds", **limits)
+	if "error" in limits or "unsupported" in limits:
+		return None
+	truth = str(store.parent / f"{store.name}@truth.json")
+	for cache in ("cold", "warm"):  # once each: it reads every recording in full
+		if cache == "cold":
+			_evict(store)
+		emit(**base, step="select", op="read_everything", cache=cache,
+			 **_safe(select_step.truth, setup, str(store), limits, truth, timeout=None))
+	for op in ("segments", "windows", "chain"):
+		for cache in ("cold", "warm"):
+			for rep in range(reps):
+				if cache == "cold":
+					_evict(store)
+				else:
+					_safe(select_step.search, setup, str(store), op, limits, truth)  # warm-up
+				emit(**base, step="select", op=op, cache=cache, rep=rep,
+					 **_safe(select_step.search, setup, str(store), op, limits, truth))
+	for cache in ("cold", "warm"):
+		for rep in range(reps):
+			sums = {}
+			for how in ("loop", "plan"):
+				if cache == "cold":
+					_evict(store)
+				else:
+					_safe(select_step.epochs, setup, str(store), how)
+				result = _safe(select_step.epochs, setup, str(store), how)
+				sums[how] = result.get("checksum")
+				if how == "plan":  # the same numbers as the loop read
+					result["ok"] = sums["plan"] is not None and sums["plan"] == sums["loop"]
+				emit(**base, step="select", op=f"epochs_{how}", cache=cache, rep=rep, **result)
+	Path(truth).unlink(missing_ok=True)
+	return {k: v for k, v in limits.items() if k.startswith("rms_")}
 
 
 def _discard(store: Path) -> None:
