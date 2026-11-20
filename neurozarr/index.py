@@ -448,6 +448,10 @@ class Table:
 		cached = self._cache.get("packed_subjects")
 		if cached is None:
 			info = json.loads(self.buffer("subject_info").tobytes())
+			if "type_maps" in info:  # shared type maps, referred to by position
+				maps = info["type_maps"]
+				info = {sub: {**e, **{k: maps[e[k]] for k in ("types", "child_types") if isinstance(e.get(k), int)}}
+						for sub, e in info["subjects"].items()}
 			ids, starts, stops = self.subject_spans()
 			cached = {sub: {"start": int(a), "stop": int(b), **info[sub]} for sub, a, b in zip(ids, starts, stops)}
 			self._cache["packed_subjects"] = cached
@@ -811,7 +815,7 @@ def _bloom_rows(table: "Table", name: str, spec: dict[str, Any], rows: np.ndarra
 # ---- the packed index ----------------------------------------------------------------
 
 _TEXT = "\x00text"  # the text half of a column that is numeric in some subjects, text in others
-_FORMAT_KEYS = ("n", "paths", "columns", "buffers")
+_FORMAT_KEYS = ("n", "paths", "columns", "buffers", "children")  # the packed index has its own layout
 
 
 def pack(previous: "Table | None", stale: dict[str, "Table | None"]) -> tuple[bytes, dict[str, bytes]]:
@@ -831,7 +835,8 @@ def pack(previous: "Table | None", stale: dict[str, "Table | None"]) -> tuple[by
 		kept = {sub: info for sub, info in previous.packed_subjects().items() if sub not in stale}
 		ranges = [np.arange(info["start"], info["stop"]) for info in kept.values()]
 		parts.append((previous, np.concatenate(ranges) if ranges else np.zeros(0, np.intp)))
-		headers.update({sub: {k: info[k] for k in ("header", "types", "child_types") if k in info}
+		headers.update({sub: {**{k: info[k] for k in ("types", "child_types") if k in info},  # older blobs kept
+							   "header": {k: v for k, v in info["header"].items() if k not in _FORMAT_KEYS}}  # the layout
 						for sub, info in kept.items()})
 	for sub, table in stale.items():
 		if table is not None:
@@ -866,7 +871,15 @@ def pack(previous: "Table | None", stale: dict[str, "Table | None"]) -> tuple[by
 		starts.append(at)
 		stops.append(stop)
 		at = stop
-	info = json.dumps({sub: headers[sub] for sub in ids}, separators=(",", ":")).encode()
+	# column types are usually the same in every subject: each distinct map stored once
+	# (2,500 copies were 1.2 of 1.7 MB, parsed by the first query that needs a header)
+	shared: dict[str, int] = {}
+
+	def ref(types: dict[str, Any]) -> int:
+		return shared.setdefault(json.dumps(types, sort_keys=True, separators=(",", ":")), len(shared))
+	entries = {sub: {**headers[sub], **{k: ref(headers[sub][k]) for k in ("types", "child_types") if k in headers[sub]}}
+			   for sub in ids}
+	info = json.dumps({"subjects": entries, "type_maps": [json.loads(t) for t in shared]}, separators=(",", ":")).encode()
 	return _encode_columns(paths, columns, {"subject_ids": ids}, {
 		"subject_start": np.array(starts, dtype=np.int64), "subject_stop": np.array(stops, dtype=np.int64),
 		"subject_info": np.frombuffer(info, dtype=np.uint8)}, children, split=True)
