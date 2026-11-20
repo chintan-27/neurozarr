@@ -13,6 +13,7 @@ MYPY = Path(sys.executable).with_name("mypy")
 
 pytestmark = [
 	pytest.mark.skipif(not MYPY.exists(), reason="mypy not installed"),
+	pytest.mark.timeout(120),  # each runs mypy over the whole package: ~25 s, over 30 s under load
 ]
 
 
