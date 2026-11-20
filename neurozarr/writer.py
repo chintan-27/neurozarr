@@ -1,5 +1,7 @@
+import base64
 import itertools
 import json
+import warnings
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -148,74 +150,190 @@ def encoded_chunks(raw: "mne.io.BaseRaw", layout: RecordingLayout, codec: "Codec
 
 
 class ChannelStats:
-	"""Per-channel min, max, mean and RMS of a recording, gathered from its blocks as
-	they are written (no second pass) -- in stored values, turned into physical units
-	with the recording's scale and offset, so they agree with what a read returns."""
+	"""Per-channel min, max, mean and RMS of a recording -- over the whole of it (level 0)
+	and over each window of ``window`` samples (level 1, when ``window`` > 0) -- gathered
+	from its blocks as they are written, in order (no second pass). Kept in stored values
+	and turned into physical units with the recording's scale and offset, so they agree
+	with what a read returns. Window sums, minima and maxima combine exactly, so a window
+	split across two blocks comes out the same as one read whole."""
 
-	def __init__(self, n_channels: int):
-		self.low = np.full(n_channels, np.inf)
-		self.high = np.full(n_channels, -np.inf)
-		self.total = np.zeros(n_channels)
-		self.squares = np.zeros(n_channels)
-		self.count = np.zeros(n_channels, dtype=np.int64)
+	def __init__(self, n_channels: int, window: int = 0):
+		self.window = window
+		self._width = window if window > 0 else 1 << 62  # no windows: one spanning everything
+		self.at = 0  # samples seen
+		self.used = 0  # windows touched
+		self.low = np.full((n_channels, 1), np.inf)
+		self.high = np.full((n_channels, 1), -np.inf)
+		self.total = np.zeros((n_channels, 1))
+		self.squares = np.zeros((n_channels, 1))
+		self.count = np.zeros((n_channels, 1), dtype=np.int64)
+
+	def _grow(self, windows: int) -> None:
+		have = self.low.shape[1]
+		if windows <= have:
+			return
+		more = max(windows, 2 * have) - have  # doubling: blocks add a few windows at a time
+		for name, fill in (("low", np.inf), ("high", -np.inf), ("total", 0.0), ("squares", 0.0), ("count", 0)):
+			old = getattr(self, name)
+			setattr(self, name, np.concatenate([old, np.full((old.shape[0], more), fill, dtype=old.dtype)], axis=1))
 
 	def add(self, block: np.ndarray) -> None:
-		# in the block's own type, summed in 64 bits, no float64 copy: 4 vs 24 ms for an
-		# HBN EEG chunk (129 x 16384 float32), which made statistics 15-30% of conversion
+		start, stop = self.at, self.at + block.shape[1]
+		self.at = stop
+		if block.shape[1] == 0:
+			return
+		first, last = start // self._width, (stop - 1) // self._width
+		self._grow(last + 1)
+		self.used = max(self.used, last + 1)
+		cuts = np.concatenate([[0], np.arange(first + 1, last + 1) * self._width - start]).astype(np.intp)
+		ends = np.append(cuts[1:], block.shape[1])
+		windows = slice(first, last + 1)
+		# in the block's own type, summed in 64 bits, no float64 copy of the block: 4 vs 24 ms
+		# for an HBN EEG chunk (129 x 16384 float32), which made statistics 15-30% of conversion
 		if block.dtype.kind == "f":
-			total = np.add.reduce(block, axis=1, dtype=np.float64)
+			total = np.add.reduceat(block, cuts, axis=1, dtype=np.float64)
 			if not np.isfinite(total).all():  # a NaN or inf somewhere: the careful way
-				self._add_with_missing(block)
+				self._add_with_missing(block, cuts, windows)
 				return
-			squares = np.einsum("ij,ij->i", block, block, dtype=np.float64)
+			squares = np.stack([np.einsum("ij,ij->i", block[:, a:b], block[:, a:b], dtype=np.float64)
+								for a, b in zip(cuts, ends)], axis=1)
 		else:
-			total = np.add.reduce(block, axis=1, dtype=np.int64).astype(np.float64)
+			total = np.add.reduceat(block, cuts, axis=1, dtype=np.int64).astype(np.float64)
 			wide = block.astype(np.int32)  # int16 squared overflows int16, never int32
-			squares = np.einsum("ij,ij->i", wide, wide, dtype=np.int64).astype(np.float64)
-		self.low = np.minimum(self.low, block.min(axis=1))
-		self.high = np.maximum(self.high, block.max(axis=1))
-		self.total += total
-		self.squares += squares
-		self.count += block.shape[1]
+			squares = np.add.reduceat(wide * wide, cuts, axis=1, dtype=np.int64).astype(np.float64)
+		self.low[:, windows] = np.minimum(self.low[:, windows], np.minimum.reduceat(block, cuts, axis=1))
+		self.high[:, windows] = np.maximum(self.high[:, windows], np.maximum.reduceat(block, cuts, axis=1))
+		self.total[:, windows] += total
+		self.squares[:, windows] += squares
+		self.count[:, windows] += (ends - cuts)[None, :]
 
-	def _add_with_missing(self, block: np.ndarray) -> None:
+	def _add_with_missing(self, block: np.ndarray, cuts: np.ndarray, windows: slice) -> None:
 		values = np.where(np.isfinite(block), block.astype(np.float64), np.nan)  # inf counts as missing, like NaN
-		self.count += np.isfinite(values).sum(axis=1)
-		self.low = np.fmin(self.low, np.fmin.reduce(values, axis=1))  # fmin skips NaN
-		self.high = np.fmax(self.high, np.fmax.reduce(values, axis=1))
-		self.total += np.nansum(values, axis=1)
-		self.squares += np.nansum(values * values, axis=1)
+		finite = np.isfinite(values)
+		zeroed = np.where(finite, values, 0.0)
+		self.count[:, windows] += np.add.reduceat(finite, cuts, axis=1, dtype=np.int64)
+		self.low[:, windows] = np.fmin(self.low[:, windows], np.fmin.reduceat(values, cuts, axis=1))  # fmin skips NaN
+		self.high[:, windows] = np.fmax(self.high[:, windows], np.fmax.reduceat(values, cuts, axis=1))
+		self.total[:, windows] += np.add.reduceat(zeroed, cuts, axis=1)
+		self.squares[:, windows] += np.add.reduceat(zeroed * zeroed, cuts, axis=1)
 
 	def blocks(self, chunks: "Iterator[tuple[int, int, np.ndarray]]") -> "Iterator[tuple[int, int, np.ndarray]]":
 		for start, stop, block in chunks:
 			self.add(block)
 			yield start, stop, block
 
-	def result(self, scale: "np.ndarray | None", offset: "np.ndarray | None") -> dict[str, list[float | None]]:
+	@staticmethod
+	def _physical(low: np.ndarray, high: np.ndarray, total: np.ndarray, squares: np.ndarray, count: np.ndarray,
+				  scale: "np.ndarray | None", offset: "np.ndarray | None") -> tuple[np.ndarray, ...]:
+		"""(min, max, mean, rms) in physical units, NaN where nothing was counted."""
 		with np.errstate(invalid="ignore", divide="ignore"):
-			mean, mean_square = self.total / self.count, self.squares / self.count
-			low, high = self.low, self.high
+			mean, mean_square = total / count, squares / count
 			if scale is not None and offset is not None:
-				ends = (scale * self.low + offset, scale * self.high + offset)
+				a, b = scale.reshape(-1, *(1,) * (low.ndim - 1)), offset.reshape(-1, *(1,) * (low.ndim - 1))
+				ends = (a * low + b, a * high + b)
 				low, high = np.minimum(*ends), np.maximum(*ends)
-				mean_square = scale * scale * mean_square + 2 * scale * offset * mean + offset * offset
-				mean = scale * mean + offset
+				mean_square = a * a * mean_square + 2 * a * b * mean + b * b
+				mean = a * mean + b
 			rms = np.sqrt(np.maximum(mean_square, 0))
+		empty = count == 0
+		return tuple(np.where(empty | ~np.isfinite(v), np.nan, v) for v in (low, high, mean, rms))
+
+	def result(self, scale: "np.ndarray | None", offset: "np.ndarray | None") -> dict[str, Any]:
+		"""Level 0, per channel: min, max, mean, rms -- and with windows, the range of the
+		windows' rms and mean (what lets a search rule out a channel without level 1)."""
+		k = self.used
+		low, high, mean, rms = self._physical(
+			self.low[:, :k].min(axis=1, initial=np.inf), self.high[:, :k].max(axis=1, initial=-np.inf),
+			self.total[:, :k].sum(axis=1), self.squares[:, :k].sum(axis=1), self.count[:, :k].sum(axis=1), scale, offset)
 
 		def clean(values: np.ndarray) -> list[float | None]:
-			return [float(v) if np.isfinite(v) and n > 0 else None for v, n in zip(values, self.count)]
-		return {"min": clean(low), "max": clean(high), "mean": clean(mean), "rms": clean(rms)}
+			return [float(v) if np.isfinite(v) else None for v in values]
+		out: dict[str, Any] = {"min": clean(low), "max": clean(high), "mean": clean(mean), "rms": clean(rms)}
+		if self.window > 0:
+			_, _, wmean, wrms = self._physical(*self._used(), scale, offset)
+			with warnings.catch_warnings():
+				warnings.simplefilter("ignore", RuntimeWarning)  # a channel with no counted window: NaN
+				out.update({"window_rms_min": clean(np.nanmin(wrms, axis=1, initial=np.inf)),
+							"window_rms_max": clean(np.nanmax(wrms, axis=1, initial=-np.inf)),
+							"window_mean_min": clean(np.nanmin(wmean, axis=1, initial=np.inf)),
+							"window_mean_max": clean(np.nanmax(wmean, axis=1, initial=-np.inf))})
+		return out
+
+	def _used(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+		k = self.used
+		return self.low[:, :k], self.high[:, :k], self.total[:, :k], self.squares[:, :k], self.count[:, :k]
+
+	def windows(self, scale: "np.ndarray | None", offset: "np.ndarray | None") -> np.ndarray:
+		"""Level 1: (min, max, mean, rms) x channel x window, float32, physical units."""
+		return np.stack(self._physical(*self._used(), scale, offset)).astype(np.float32)
 
 
-def stats_of_array(array: zarr.Array, attrs: dict[str, Any]) -> dict[str, list[float | None]]:
-	"""Level-0 statistics of a stored recording, read back one chunk column at a time."""
-	stats = ChannelStats(array.shape[0])
+WINDOWS = "stats"  # a recording's level-1 statistics array, beside its "data"
+
+
+def stats_window(codec: "CodecConfig", sfreq: Any) -> int:
+	"""Samples per level-1 window (0: none)."""
+	if not codec.stats_window_s or not isinstance(sfreq, (int, float)) or isinstance(sfreq, bool) or sfreq <= 0:
+		return 0
+	return max(1, round(codec.stats_window_s * float(sfreq)))
+
+
+# Level-1 statistics this small go inline, in the recording's attrs, not in an array of
+# their own: zarr/icechunk spend ~2 ms creating each array, +9% on converting 1,200 ten-
+# second recordings (16 channels x 10 windows: 2.5 KB); HBN EEG's (~600 KB) cost nothing.
+INLINE_WINDOWS_BYTES = 4096
+
+
+def stats_attr(stats: ChannelStats, scale: "np.ndarray | None", offset: "np.ndarray | None",
+			   sfreq: Any) -> tuple[dict[str, Any], np.ndarray | None]:
+	"""What a recording's ``_neurozarr_stats`` attr holds -- level 0, and level 1 when
+	small -- and the level-1 array to store beside the data (None: inline, or none)."""
+	out = stats.result(scale, offset)
+	if not (stats.window > 0 and stats.used):
+		return out, None
+	out["window_samples"] = stats.window
+	out["window_s"] = stats.window / float(sfreq)
+	windows = stats.windows(scale, offset)
+	if windows.nbytes <= INLINE_WINDOWS_BYTES:
+		out["windows"] = base64.b64encode(windows.astype("<f4").tobytes()).decode()
+		return out, None
+	return out, windows
+
+
+def windows_metadata(windows: np.ndarray) -> Any:
+	# one chunk per hour of windows: a search reads all of a candidate's anyway
+	return util.array_metadata(windows.shape, np.float32, (4, windows.shape[1], min(max(windows.shape[2], 1), 3600)),
+							   [], "auto")
+
+
+def put_windows(group: zarr.Group, windows: np.ndarray | None) -> None:
+	"""Store a recording's level-1 array (or drop it: inline now, or none)."""
+	existing = group.get(WINDOWS)
+	if windows is None:
+		if existing is not None:
+			del group[WINDOWS]
+		return
+	if isinstance(existing, zarr.Array) and existing.shape == windows.shape \
+			and np.array_equal(np.asarray(existing[...]), windows, equal_nan=True):
+		return  # unchanged: no new chunk in the version
+	meta = windows_metadata(windows)
+	group.create_array(WINDOWS, shape=windows.shape, dtype=np.float32, chunks=meta.chunks, compressors="auto",
+					   overwrite=True)[...] = windows
+
+
+def stats_of_array(array: zarr.Array, attrs: dict[str, Any], window: int = 0) -> ChannelStats:
+	"""Statistics of a stored recording, read back one chunk column at a time."""
+	stats = ChannelStats(array.shape[0], window)
 	step = array.chunks[-1]
 	for start in range(0, array.shape[-1], step):
 		stats.add(np.asarray(array[:, start:start + step]))
+	return stats
+
+
+def scale_offset(attrs: dict[str, Any]) -> "tuple[np.ndarray | None, np.ndarray | None]":
 	scale, offset = attrs.get("data_scale"), attrs.get("data_offset")
-	return stats.result(None if scale is None else np.asarray(scale, dtype=np.float64),
-						None if offset is None else np.asarray(offset, dtype=np.float64))
+	return (None if scale is None else np.asarray(scale, dtype=np.float64),
+			None if offset is None else np.asarray(offset, dtype=np.float64))
 
 
 def recording_chunks(raw: "mne.io.BaseRaw", layout: RecordingLayout, codec: "CodecConfig") -> tuple[int, ...]:
@@ -272,6 +390,10 @@ class CodecConfig:
 	max_chunk_channels : int, default 64
 		Cap on channels per chunk of a recording. Wider recordings are split
 		into channel blocks, so reading a few channels does not read them all.
+	stats_window_s : float, default 1.0
+		Length of the windows each channel's statistics are kept for (min, max,
+		mean and RMS per window, beside the data), which ``segments()`` searches.
+		0 keeps only the statistics over the whole recording.
 
 	Examples
 	--------
@@ -285,6 +407,7 @@ class CodecConfig:
 	chunk_target_bytes: int = 8 * 1024 * 1024
 	max_chunk_samples: int = 65536
 	max_chunk_channels: int = 64
+	stats_window_s: float = 1.0
 
 	def __post_init__(self) -> None:
 		if self.dtype not in ("int16", "float16", "float32", "float64"):
@@ -303,6 +426,9 @@ class CodecConfig:
 		if isinstance(self.max_chunk_channels, bool) or not isinstance(self.max_chunk_channels, int) \
 				or self.max_chunk_channels <= 0:
 			raise ValidationError("max_chunk_channels must be positive")
+		if isinstance(self.stats_window_s, bool) or not isinstance(self.stats_window_s, (int, float)) \
+				or self.stats_window_s < 0:
+			raise ValidationError("stats_window_s must be zero or positive")
 
 
 # Every commit of a fork records the fork's snapshot id in the commit's metadata, so a
@@ -549,7 +675,7 @@ class Writer:
 		attrs, layout, shape, chunks, compressors = self._recording_plan(item)
 		stored = self._stored_sidecars(path, group.path)
 		events = self._add_annotations(group, item.raw)
-		stats = ChannelStats(shape[0])
+		stats = ChannelStats(shape[0], stats_window(self._codec, attrs.get("SamplingFrequency")))
 		current = group.attrs.asdict()
 		if {**current, **attrs} != current:
 			util.set_attrs(group, attrs)
@@ -569,7 +695,9 @@ class Writer:
 			)
 			for start, stop, encoded in stats.blocks(encoded_chunks(item.raw, layout, self._codec, chunks[-1])):
 				array[:, start:stop] = encoded
-		util.set_attrs(group, {STATS_ATTR: stats.result(layout.scale, layout.offset)})
+		summary, windows = stats_attr(stats, layout.scale, layout.offset, attrs.get("SamplingFrequency"))
+		util.set_attrs(group, {STATS_ATTR: summary})
+		put_windows(group, windows)
 		self._capture(group.path, "recording",
 					  {k: v for k, v in group.attrs.asdict().items() if k != "_neurozarr_item_type"}, node=array,
 					  events=events, stored=stored)
@@ -610,7 +738,10 @@ class Writer:
 			events = None  # a sidecar events table, already written, wins
 		metadata = util.array_metadata(shape, layout.dtype, chunks, self._codec.filters, compressors)  # sync: not in the coroutine
 		encoder = util._blosc_encoder(metadata)
-		stats = ChannelStats(shape[0])
+		sfreq = attrs.get("SamplingFrequency")
+		stats = ChannelStats(shape[0], stats_window(self._codec, sfreq))
+		if stats.window:
+			windows_metadata(np.zeros((4, 1, 1), np.float32))  # its template, made here: sync, not in the coroutine
 
 		pending, self._pending = self._pending, []
 
@@ -625,7 +756,11 @@ class Writer:
 			await util.write_blocks_async(array, stats.blocks(encoded_chunks(item.raw, layout, self._codec, chunks[-1])),
 										  encoder, util.cpu_count())
 			# the attributes once, after the samples: their statistics are known only now
-			await target.update_attributes({**attrs, STATS_ATTR: stats.result(layout.scale, layout.offset)})
+			summary, windows = stats_attr(stats, layout.scale, layout.offset, sfreq)
+			await target.update_attributes({**attrs, STATS_ATTR: summary})
+			if windows is not None:
+				level1 = await util.new_array_async(target, WINDOWS, windows_metadata(windows))
+				await level1.setitem(slice(None), windows)
 			return array
 
 		array = zarr.Array(group._sync(write()))
@@ -743,7 +878,14 @@ class Writer:
 		else:
 			array.set_orthogonal_selection((np.asarray(channels), window), values)
 		recording = cast(zarr.Group, group[name])
-		util.set_attrs(recording, {STATS_ATTR: stats_of_array(array, recording.attrs.asdict())})
+		attrs = recording.attrs.asdict()
+		# ponytail: re-reads the whole recording; recompute only the touched windows and chunk
+		# columns if corrections of long recordings get slow
+		stats = stats_of_array(array, attrs, stats_window(self._codec, attrs.get("SamplingFrequency")))
+		scale, offset = scale_offset(attrs)
+		summary, windows = stats_attr(stats, scale, offset, attrs.get("SamplingFrequency"))
+		util.set_attrs(recording, {STATS_ATTR: summary})
+		put_windows(recording, windows)
 		self._forget("/".join(path), below=False)
 		record_write(values.nbytes)
 		log_mem()

@@ -229,6 +229,17 @@ kids_rest.count(by=subject.sex); bad.stats(channel.data.rms); kids_rest.explain(
 for rec in kids_rest: ...                             # the usual recording views
 ```
 
+Each channel's min, max, mean and RMS are also kept for every second (`CodecConfig(stats_window_s=...)`), beside the data, so a search can find moments without reading samples:
+
+```python
+from neurozarr import segment, window
+repo.select.segments(segment.data.rms > 200 * uV)                          # one channel in one second
+repo.select.channels(channel.name == "Cz").segments(segment.data.max > 500 * uV).spans()  # merged into intervals
+repo.select.windows(segment.count(segment.data.rms > 150 * uV) >= 3)        # seconds with 3+ loud channels
+```
+
+The catalog rules out channels that can't match; only the rest's per-second statistics are read. Those are stored as float32.
+
 Going down keeps the children of what was kept, going up keeps the parents with a kept child. Several conditions in one step must all hold; combine them with `&`, `|`, `~`. A field answers to its name in the source files (`subject.Age`) and to its BIDS name (`subject.age`); what neurozarr measured from the data is under `.data` (`recording.data.sfreq`, `channel.data.rms`). Declare a dataset's own names with `repo.aliases.set(subject.age, "age_months", unit="month")`. Conditions can also be written as text, with the same names: `repo.select.recordings("subject.age < 12 and recording.task == 'rest'")`.
 
 Recordings are stored as int16 with per-channel scale/offset; `.data()` and `.raw()` undo that for you, so what you read back matches the source to floating-point precision. Table columns keep their dtypes — numbers come back as numbers. `mne` annotations are stored as an events table and put back on the `Raw` when you read it.

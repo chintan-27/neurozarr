@@ -60,7 +60,7 @@ CHILDREN = "_children"  # a row's child rows: {family: {column: [values]}}
 TABLE = "_table"  # a captured channels/events table's contents, joined onto its recording at commit
 STORED = "_stored_sidecars"  # a captured recording's sidecar tables written before this session
 STATS_ATTR = "_neurozarr_stats"  # a recording's level-0 statistics, per channel, in its attrs
-STATS = ("min", "max", "mean", "rms")
+STATS = ("min", "max", "mean", "rms", "window_rms_min", "window_rms_max", "window_mean_min", "window_mean_max")
 FAMILIES = ("ch", "ev")  # channels, events: queried as ch.<column>, ev.<column>
 
 
@@ -112,6 +112,9 @@ def make_row(path: str, kind: str, entities: dict[str, Any], meta: dict[str, Any
 		if isinstance(sfreq, (int, float)) and not isinstance(sfreq, bool) and sfreq > 0:
 			row["sfreq"] = float(sfreq)
 			row["duration_s"] = row["n_samples"] / float(sfreq)
+	stats = meta.get(STATS_ATTR)
+	if kind == "recording" and isinstance(stats, dict) and isinstance(stats.get("window_s"), (int, float)):
+		row["stats_window_s"] = float(stats["window_s"])  # it has level-1 statistics, windows this long
 	if columns is not None:
 		row["n_columns"] = len(columns)
 	if uri is not None:
@@ -550,7 +553,7 @@ def build_subject(root: zarr.Group, sub_id: str) -> Pending:
 					"session_attrs": {ses: scalars(cast(zarr.Group, root[ses]).attrs.asdict(), "") for ses in sessions}})
 
 
-_OWN_CHILDREN = ("data", "events", "channels")  # read.py's recording facade children: not items
+_OWN_CHILDREN = ("data", "events", "channels", "stats")  # read.py's recording facade children: not items
 
 
 def update_subject(previous: "Table | None", root: zarr.Group, sub_id: str, changes: dict[str, list[str]],

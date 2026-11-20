@@ -1250,20 +1250,24 @@ class Repo:
 		"""
 		if self._mode != "a":
 			raise PermissionError("repository was opened read-only")
-		from .writer import ChannelStats
+		from .writer import ChannelStats, put_windows, scale_offset, stats_attr, stats_window
 		done = 0
 		for view in self.find():
 			meta = view.meta
-			if not overwrite and nzindex.STATS_ATTR in meta:
+			sfreq = meta.get("SamplingFrequency")
+			window = stats_window(self._codec or CodecConfig(), sfreq)
+			have = meta.get(nzindex.STATS_ATTR)
+			if not overwrite and isinstance(have, dict) and (not window or "window_s" in have):
 				continue
-			stats = ChannelStats(view.shape[0])
+			stats = ChannelStats(view.shape[0], window)
 			step = view.array.chunks[-1]
 			for start in range(0, view.shape[1], step):  # a chunk column at a time: bounded memory
 				stats.add(view._stored(None, slice(start, start + step)))
-			scale, offset = meta.get("data_scale"), meta.get("data_offset")
-			view.set_attrs({nzindex.STATS_ATTR: stats.result(
-				None if scale is None else np.asarray(scale, dtype=np.float64),
-				None if offset is None else np.asarray(offset, dtype=np.float64))})
+			scale, offset = scale_offset(meta)
+			summary, windows = stats_attr(stats, scale, offset, sfreq)
+			view.set_attrs({nzindex.STATS_ATTR: summary})
+			writer = self._writer_for(view.path.split("/", 1)[0])
+			put_windows(cast(zarr.Group, writer.root[view.path.split("/", 1)[1]]), windows)
 			done += 1
 		return done
 
@@ -1460,6 +1464,25 @@ class Repo:
 		"""This dataset's declared field names: ``repo.aliases.set(subject.age, "AgeAtScan")``."""
 		from .chain import Aliases
 		return Aliases(self)
+
+	def _window_stats(self, path: str, version: str | None) -> "tuple[np.ndarray, float] | None":
+		"""A recording's per-window statistics: from its attrs, read straight from the
+		subject's snapshot file when the store is local (opening each recording through
+		zarr cost ~7 ms, nearly all of a segment search); else through its view."""
+		from .read import inline_window_stats
+		sub_id, _, rel = path.partition("/")
+		manifest = self._manifest(version)
+		repo_dir = direct.local_repo(self.target, sub_id)
+		if manifest is not None and repo_dir is not None and sub_id in manifest.subject_snapshots:
+			try:
+				attrs = direct.node_attrs(repo_dir, manifest.subject_snapshots[sub_id], "/" + rel)
+			except direct.Unsupported:
+				attrs = None
+			if attrs is not None:
+				where, found = inline_window_stats(attrs)
+				if where != "array":
+					return found
+		return cast("tuple[np.ndarray, float] | None", self.get(path, version).window_stats())
 
 	def _subject_headers(self, version: str | None) -> dict[str, dict[str, Any]]:
 		"""Every subject's index header (its sessions and their attributes), from the packed
@@ -2294,7 +2317,7 @@ def _item_of(node_path: str) -> str:
 	"""The item a stored node belongs to: a recording's ``data`` array and a table's
 	packed column arrays belong to their group; anything else is its own item."""
 	parts = node_path.strip("/").split("/")
-	if len(parts) > 1 and (parts[-1] == "data" or re.fullmatch(r"[cg]\d{6}(__mask)?", parts[-1])):
+	if len(parts) > 1 and (parts[-1] in ("data", "stats") or re.fullmatch(r"[cg]\d{6}(__mask)?", parts[-1])):
 		parts = parts[:-1]
 	return "/".join(parts)
 

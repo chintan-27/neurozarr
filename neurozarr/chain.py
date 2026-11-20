@@ -40,10 +40,14 @@ if TYPE_CHECKING:
 
 	from .repo import Repo
 
-LEVELS = ("subject", "session", "recording", "channel", "event")
+LEVELS = ("subject", "session", "recording", "channel", "event", "window", "segment")
 _ANCESTORS: dict[str, tuple[str, ...]] = {
 	"subject": (), "session": ("subject",), "recording": ("subject", "session"),
-	"channel": ("subject", "session", "recording"), "event": ("subject", "session", "recording")}
+	"channel": ("subject", "session", "recording"), "event": ("subject", "session", "recording"),
+	# a window: one stretch of a recording, all its channels; a segment: one channel in one window
+	"window": ("subject", "session", "recording"),
+	"segment": ("subject", "session", "recording", "channel", "window")}
+_MEASURED = ("window", "segment")  # levels made of neurozarr's statistics, no source fields
 _BELOW = {level: tuple(other for other in LEVELS if level in _ANCESTORS[other]) for level in LEVELS}
 FAMILY = {"channel": "ch", "event": "ev"}
 ALIASES_ATTR = "_neurozarr_aliases"
@@ -74,8 +78,13 @@ DATA: dict[str, dict[str, tuple[str, Unit | None]]] = {
 				  "n_samples": ("n_samples", None), "nbytes": ("nbytes", None), "dtype": ("dtype", None),
 				  "shape": ("shape", None), "chunks": ("chunks", None), "codec": ("codec", None),
 				  "kind": ("kind", None), "n_columns": ("n_columns", None), "uri": ("uri", None),
-				  "media_type": ("media_type", None), "prefix": ("prefix", None)},
-	"channel": {k: (f"ch.data.{k}", V) for k in ("min", "max", "mean", "rms")},
+				  "media_type": ("media_type", None), "prefix": ("prefix", None),
+				  "stats_window": ("stats_window_s", s)},
+	"channel": {k: (f"ch.data.{k}", V) for k in ("min", "max", "mean", "rms", "window_rms_min", "window_rms_max",
+												 "window_mean_min", "window_mean_max")},
+	"segment": {**{k: (f"seg.{k}", V) for k in ("min", "max", "mean", "rms")},
+				"start": ("seg.start", s), "stop": ("seg.stop", s), "index": ("seg.index", None)},
+	"window": {"start": ("win.start", s), "stop": ("win.stop", s), "index": ("win.index", None)},
 }
 _NOT_SOURCE = {"path", "sub", "ses"} | {column for column, _ in DATA["recording"].values()}
 
@@ -304,7 +313,7 @@ class Level:
 		return f"<Level {self._name}{'.data' if self._data else ''}>"
 
 
-subject, session, recording, channel, event = (Level(name) for name in LEVELS)
+subject, session, recording, channel, event, window, segment = (Level(name) for name in LEVELS)
 
 
 # ---- conditions, as text (for the command line and URLs) --------------------------------
@@ -423,6 +432,8 @@ class Resolver:
 			return {c[len("participant."):]: c for c in self._columns if c.startswith("participant.")}
 		if level == "session":
 			return {k: f"session.{k}" for k in sorted({k for _, _, attrs in self.sessions() for k in attrs})}
+		if level in _MEASURED:
+			return {}
 		if level in FAMILY:
 			prefix = FAMILY[level] + "."
 			return {c[len(prefix):]: c for c in self._columns
@@ -447,8 +458,8 @@ class Resolver:
 		"""The index columns a field reads (several: whichever each row has, first first),
 		each with its unit, and the unit the field itself is compared in."""
 		if ref.name == _ID:
-			if ref.level in FAMILY:
-				raise ValidationError(f"{ref.level}s have no id of their own: use {ref.level}.name, or recording.id")
+			if ref.level in FAMILY or ref.level in _MEASURED:
+				raise ValidationError(f"{ref.level}s have no id of their own: use their fields, or recording.id")
 			return [(_KEY_COLUMN[ref.level], None)], None
 		if ref.data:
 			table = DATA.get(ref.level, {})
@@ -608,28 +619,36 @@ class _Result:
 	chunks: list[tuple[Part, np.ndarray]] = field(default_factory=list)
 	view_of: Any = None
 	plan: dict[str, Any] | None = None
+	frame: dict[str, np.ndarray] | None = None  # windows and segments: their statistics, one entry each
 
 	def subjects(self) -> list[str]:
 		if self.level == "subject":
 			return list(self.keys)
 		if self.level == "session":
 			return [sub for sub, _ in self.keys]
-		paths = self.keys if self.level == "recording" else [path for path, _ in self.keys]
-		return [p.split("/", 1)[0] for p in paths]
+		return [p.split("/", 1)[0] for p in self.recordings()]
 
 	def sessions(self) -> list[tuple[str, str | None]]:
 		if self.level == "session":
 			return list(self.keys)
-		paths = self.keys if self.level == "recording" else [path for path, _ in self.keys]
-		return [(place["sub"], place["ses"]) for place in map(_place, paths)]
+		return [(place["sub"], place["ses"]) for place in map(_place, self.recordings())]
 
 	def recordings(self) -> list[str]:
-		return list(self.keys) if self.level == "recording" else [path for path, _ in self.keys]
+		return list(self.keys) if self.level == "recording" else [key[0] for key in self.keys]
 
 	def keys_at(self, level: str) -> list[Any]:
+		"""Each thing's key at ``level`` (its own, or an ancestor's)."""
+		if level == self.level:
+			return list(self.keys)
 		if level == "subject":
 			return self.subjects()
-		return cast("list[Any]", self.sessions()) if level == "session" else cast("list[Any]", self.recordings())
+		if level == "session":
+			return cast("list[Any]", self.sessions())
+		if level == "recording":
+			return cast("list[Any]", self.recordings())
+		if self.level == "segment":  # (recording, channel, window) -> its channel or window
+			return [(p, c) for p, c, _ in self.keys] if level == "channel" else [(p, w) for p, _, w in self.keys]
+		raise ValueError(f"{level}s are not above {self.level}s")
 
 
 @dataclass
@@ -654,6 +673,10 @@ class ChainExplanation:
 			lines.append(f"step {i}    {step.level}s where {step.text}: {step.matches:,} match")
 			for name, how in step.notes.items():
 				lines.append(f"          {name} -> {how}")
+			if step.plan and "statistics_read" in step.plan:
+				p = step.plan
+				lines.append(f"          per-window statistics read for {p['candidates']:,} recordings: "
+							 f"{p['statistics_read'] / 1e6:,.2f} MB (their data: {p['data_bytes'] / 1e6:,.1f} MB, not read)")
 			if step.plan:
 				sources = " · ".join(f"{k}: {v:,}" for k, v in step.plan.get("sources", {}).items() if v)
 				lines.append(f"          {step.plan.get('subjects', 0):,} subjects -> {step.plan.get('kept', 0):,} after the "
@@ -737,6 +760,17 @@ class Selection:
 		"""Events meeting the conditions."""
 		return self._step("event", conds, fields)
 
+	def windows(self, *conds: Any, **fields: Any) -> "Selection":
+		"""Windows -- stretches of a recording (1 s unless written otherwise), all its
+		channels -- meeting the conditions: ``segment.count(segment.data.rms > 150 * uV) >= 3``."""
+		return self._step("window", conds, fields)
+
+	def segments(self, *conds: Any, **fields: Any) -> "Selection":
+		"""Segments -- one channel in one window -- meeting the conditions, from the
+		statistics kept per window: ``segment.data.rms > 200 * uV``. The catalog rules out
+		channels that can't match; only the rest's statistics are read, never the data."""
+		return self._step("segment", conds, fields)
+
 	def sort(self, by: Field, descending: bool = False) -> "Selection":
 		"""Ordered by a field (missing values last); the default order is by path."""
 		return Selection(self._repo, self._version, self._resolver, self._steps, (by, descending), self._limit)
@@ -779,7 +813,8 @@ class Selection:
 			return self._eval_sessions(expr, previous)
 		restrict: list[Any] = []
 		paths: set[str] | None = None
-		same: set[Any] | None = None
+		same: set[Any] | None = None  # keys at this level the previous step allows
+		parents: dict[str, set[Any]] = {}  # keys of a level above this one (below a recording) it allows
 		if previous is not None:
 			if previous.level == "subject":
 				restrict.append(Cmp("sub", "in", tuple(previous.keys)))
@@ -788,10 +823,16 @@ class Selection:
 			else:
 				paths = set(previous.recordings())
 				restrict.append(Cmp("sub", "in", tuple(sorted({p.split("/", 1)[0] for p in paths}))))
-				if previous.level == level and level != "recording":
-					same = set(previous.keys)
+				if level != "recording" and (previous.level == level or level in _ANCESTORS[previous.level]):
+					same = set(previous.keys_at(level))  # up (or the same level): what is kept below
+				elif previous.level in _ANCESTORS[level] and previous.level != "recording":
+					parents[previous.level] = set(previous.keys)  # down from a channel or a window
 		if level == "recording":
 			return self._eval_items(expr, restrict, paths)
+		if level == "segment":
+			return self._eval_segments(expr, restrict, paths, same, parents)
+		if level == "window":
+			return self._eval_windows(expr, restrict, paths, same)
 		return self._eval_children(level, expr, restrict, paths, same)
 
 	def _query(self, expr: Any) -> Any:
@@ -858,31 +899,213 @@ class Selection:
 			out = out & m if isinstance(expr, And) else out | m
 		return out
 
-	def _counts(self, q: Q, at: str) -> Counter[Any]:
-		"""How many things at ``q.level`` match (or, for ``all``, fail) per thing at ``at``."""
+	def _counts(self, q: Q, at: str, within: _Result | None = None) -> Counter[Any]:
+		"""How many things at ``q.level`` match (or, for ``all``, fail) per thing at ``at``
+		(among the recordings ``within`` holds, if given)."""
 		if q.mode == "all":
 			if q.part is None:
 				return Counter()
 			part = Not(q.part)
 		else:
 			part = q.part
-		return Counter(self._eval(q.level, part, None).keys_at(at))
+		return Counter(self._eval(q.level, part, within).keys_at(at))
 
-	def _lower(self, expr: Any) -> Any:
+	def _lower(self, expr: Any, keep: str | None = None) -> Any:
 		"""Conditions the index's row masks can evaluate: on channels and events as
-		``Quant``, on session attributes as the set of sessions that meet them."""
+		``Quant``, on session attributes as the set of sessions that meet them, on windows
+		and segments as the recordings that meet them (``keep``: a level whose own
+		conditions stay as they are, evaluated by the caller)."""
 		if expr is None or isinstance(expr, (InSessions, Quant)):
 			return expr
 		if isinstance(expr, (And, Or)):
-			return type(expr)(tuple(self._lower(p) for p in expr.parts))
+			return type(expr)(tuple(self._lower(p, keep) for p in expr.parts))
 		if isinstance(expr, Not):
-			return Not(self._lower(expr.part))
+			return Not(self._lower(expr.part, keep))
+		if isinstance(expr, Q) and expr.level == keep:
+			return Q(expr.level, expr.mode, self._lower(expr.part, keep), expr.op, expr.k)
+		if isinstance(expr, Q) and expr.level in _MEASURED:  # answered from the statistics: as paths
+			counts = self._counts(expr, "recording")
+			if bool(_holds(expr, np.zeros(1, dtype=np.int64))[0]):  # none / all / count < k: those that fail, out
+				return Not(Cmp("path", "in", tuple(sorted(p for p, n in counts.items() if not _holds(expr, np.array([n]))[0]))))
+			return Cmp("path", "in", tuple(sorted(p for p, n in counts.items() if _holds(expr, np.array([n]))[0])))
 		if isinstance(expr, Q):
 			return Quant(FAMILY[expr.level], expr.mode, self._lower(expr.part), expr.op, expr.k)
 		if expr.column.startswith("session."):
 			rows = self._resolver.sessions()
 			return InSessions(frozenset((sub, ses) for (sub, ses, _), ok in zip(rows, self._session_mask(expr, rows)) if ok))
 		return expr
+
+	# ---- windows and segments: per-window statistics, beside each recording's data
+
+	def _candidates(self, weak: Any, restrict: list[Any], paths: set[str] | None) -> tuple[Any, list[tuple[Part, np.ndarray]]]:
+		"""Recordings with per-window statistics that may hold a match, by the catalog alone."""
+		found = self._query(And((Exists("stats_window_s"), *restrict, *([weak] if weak is not None else []))))
+		chunks = []
+		for part in found._parts:
+			table, rows = part[0], part[1]
+			if paths is not None:
+				names = table.paths
+				rows = rows[np.fromiter((names[i] in paths for i in rows), dtype=bool, count=len(rows))]
+			if len(rows):
+				chunks.append((part, rows))
+		return found, chunks
+
+	def _frame_mask(self, expr: Any, frame: dict[str, Any], parts: list[Part], level: str) -> np.ndarray:
+		"""Which windows or segments of ``frame`` match: their own statistics compared
+		directly, anything above them (channel, recording, ...) evaluated once per row of the
+		catalog and spread to them."""
+		n = len(frame["win.index"])
+		if expr is None:
+			return np.ones(n, dtype=bool)
+		if isinstance(expr, (And, Or, Not)):
+			return self._combine_masks(expr, lambda e: self._frame_mask(e, frame, parts, level))
+		if isinstance(expr, Q):  # a window's segments
+			counts = self._counts(expr, "window", _Result("recording", sorted(set(frame["path"]))))
+			found = np.array([counts.get((p, int(w)), 0) for p, w in zip(frame["path"], frame["win.index"])], dtype=np.int64)
+			return _holds(expr, found)
+		if isinstance(expr, (Cmp, Exists)) and expr.column.startswith(("seg.", "win.")):
+			column = frame[expr.column]
+			present = ~np.isnan(column)
+			if isinstance(expr, Exists):
+				return present
+			if expr.op == "like" or any(not isinstance(v, (int, float)) or isinstance(v, bool)
+										for v in (expr.value if expr.op in ("in", "not in") else (expr.value,))):
+				raise ValidationError(f"{expr.column.replace('seg.', 'segment.data.').replace('win.', 'window.data.')} "
+									  "is a number: compare it with numbers")
+			with np.errstate(invalid="ignore"):
+				if expr.op in ("in", "not in"):
+					hit = np.isin(column, np.array(expr.value, dtype=float))
+					return present & (hit if expr.op == "in" else ~hit)
+				return present & _compare(column, expr.op, expr.value)
+		out = np.zeros(n, dtype=bool)
+		for i, part in enumerate(parts):  # about a channel or the recording: once per row, then spread
+			here = frame["part"] == i
+			if not here.any():
+				continue
+			subject_values, participant = _context(part)
+			if level == "segment":
+				out[here] = child_mask(expr, part[0], "ch", subject_values, participant)[frame["child"][here]]
+			else:
+				out[here] = mask(expr, part[0], subject_values, participant)[frame["row"][here]]
+		return out
+
+	def _eval_windows(self, expr: Any, restrict: list[Any], paths: set[str] | None, same: set[Any] | None) -> _Result:
+		lowered = self._lower(expr, keep="segment")
+		found, recs = self._candidates(_weaken(lowered), restrict, paths)
+		parts: list[Part] = []
+		pieces: dict[str, list[np.ndarray]] = {k: [] for k in ("part", "row", "win.index", "win.start", "win.stop")}
+		names: list[str] = []
+		for part, rows in recs:  # a recording's windows follow from the catalog: no statistics read
+			table = part[0]
+			parts.append(part)
+			window_s, sfreq, n_samples = (table.num(c)[rows] for c in ("stats_window_s", "sfreq", "n_samples"))
+			for row, ws, fs, ns in zip(rows, window_s, sfreq, n_samples):
+				width = max(1, round(ws * fs))
+				k = -(-int(ns) // width)
+				index = np.arange(k)
+				pieces["part"].append(np.full(k, len(parts) - 1))
+				pieces["row"].append(np.full(k, row))
+				pieces["win.index"].append(index.astype(float))
+				pieces["win.start"].append(index * width / fs)
+				pieces["win.stop"].append(np.minimum((index + 1) * width, ns) / fs)
+				names.extend([table.paths[row]] * k)
+		frame = _frame(pieces, names)
+		keep = self._frame_mask(lowered, frame, parts, "window")
+		keys = [(p, int(w)) for p, w in zip(frame["path"], frame["win.index"])]
+		if same is not None:
+			keep &= np.fromiter((k in same for k in keys), dtype=bool, count=len(keys))
+		return self._measured_result("window", frame, keep, parts, "row", found._view_of, dict(found._plan))
+
+	def _eval_segments(self, expr: Any, restrict: list[Any], paths: set[str] | None, same: set[Any] | None,
+					   parents: dict[str, set[Any]]) -> _Result:
+		lowered = self._lower(expr)
+		weak = _weaken(lowered)  # what a channel must have for a segment of it to match: from the catalog
+		found, recs = self._candidates(Quant("ch", "any", weak), restrict, paths)
+		todo: list[tuple[int, int, np.ndarray]] = []  # (part, recording row, its candidate channels' rows)
+		parts: list[Part] = []
+		for part, rows in recs:
+			table = part[0]
+			parts.append(part)
+			offsets = table.child_offsets("ch")
+			picked = np.zeros(table.n, dtype=bool)
+			picked[rows] = True
+			hits = np.repeat(picked, np.diff(offsets))
+			if weak is not None:
+				hits &= child_mask(weak, table, "ch", *_context(part))
+			children = np.nonzero(hits)[0]
+			owners = np.asarray(np.searchsorted(offsets, children, side="right")) - 1
+			if "channel" in parents:
+				allowed = parents["channel"]
+				ok = np.array([(table.paths[r], int(c - offsets[r])) in allowed for c, r in zip(children, owners)], dtype=bool)
+				children, owners = children[ok], owners[ok]
+			for row in np.unique(owners):
+				todo.append((len(parts) - 1, int(row), children[owners == row]))
+		loaded = self._load_windows(found, [(parts[i], row) for i, row, _ in todo])
+		pieces: dict[str, list[np.ndarray]] = {k: [] for k in (
+			"part", "row", "child", "seg.channel", "win.index", "win.start", "win.stop",
+			"seg.min", "seg.max", "seg.mean", "seg.rms")}
+		names: list[str] = []
+		read = 0
+		for (i, row, children), got in zip(todo, loaded):
+			if got is None:
+				continue
+			values, window_s = got
+			read += values.nbytes
+			table = parts[i][0]
+			channels = children - table.child_offsets("ch")[row]
+			k = values.shape[2]
+			duration = table.num("duration_s")[row]
+			index = np.tile(np.arange(k), len(channels))
+			start = index * window_s
+			pieces["part"].append(np.full(index.size, i))
+			pieces["row"].append(np.full(index.size, row))
+			pieces["child"].append(np.repeat(children, k))
+			pieces["seg.channel"].append(np.repeat(channels, k).astype(float))
+			pieces["win.index"].append(index.astype(float))
+			pieces["win.start"].append(start)
+			pieces["win.stop"].append(np.minimum(start + window_s, duration) if np.isfinite(duration) else start + window_s)
+			for j, stat in enumerate(("min", "max", "mean", "rms")):
+				pieces[f"seg.{stat}"].append(values[j, channels, :].astype(np.float64).ravel())
+			names.extend([table.paths[row]] * index.size)
+		frame = _frame(pieces, names)
+		frame.update({"seg.start": frame["win.start"], "seg.stop": frame["win.stop"], "seg.index": frame["win.index"]})
+		keep = self._frame_mask(lowered, frame, parts, "segment")
+		keys = [(p, int(c), int(w)) for p, c, w in zip(frame["path"], frame["seg.channel"], frame["win.index"])]
+		if same is not None:
+			keep &= np.fromiter((k in same for k in keys), dtype=bool, count=len(keys))
+		windows = parents.get("window")
+		if windows is not None:
+			keep &= np.fromiter(((k[0], k[2]) in windows for k in keys), dtype=bool, count=len(keys))
+		data_bytes = sum(int(np.nansum(parts[i][0].num("nbytes")[[row]])) for i, row, _ in todo)
+		plan = {**found._plan, "candidates": len(todo), "statistics_read": read, "data_bytes": data_bytes}
+		return self._measured_result("segment", frame, keep, parts, "child", found._view_of, plan)
+
+	def _measured_result(self, level: str, frame: dict[str, Any], keep: np.ndarray, parts: list[Part], by: str,
+						 view_of: Any, plan: dict[str, Any]) -> _Result:
+		frame = {k: v[keep] for k, v in frame.items()}
+		keys: list[Any]
+		if level == "segment":
+			keys = [(p, int(c), int(w)) for p, c, w in zip(frame["path"], frame["seg.channel"], frame["win.index"])]
+		else:
+			keys = [(p, int(w)) for p, w in zip(frame["path"], frame["win.index"])]
+		chunks = []
+		for i, part in enumerate(parts):  # the catalog rows each one belongs to, part by part (path order)
+			here = frame["part"] == i
+			if here.any():
+				chunks.append((part, frame[by][here]))
+		return _Result(level, keys, chunks, view_of, plan, frame)
+
+	def _load_windows(self, found: Any, rows: list[tuple[Part, int]]) -> "list[tuple[np.ndarray, float] | None]":
+		"""Each recording's per-window statistics: one small read each, several at once."""
+		from concurrent.futures import ThreadPoolExecutor
+
+		def load(item: tuple[Part, int]) -> "tuple[np.ndarray, float] | None":
+			part, row = item
+			return self._repo._window_stats(part[0].paths[row], self._version)
+		if len(rows) < 2:
+			return [load(r) for r in rows]
+		with ThreadPoolExecutor(max_workers=min(16, len(rows))) as pool:
+			return list(pool.map(load, rows))
 
 	def _eval_items(self, expr: Any, restrict: list[Any], paths: set[str] | None) -> _Result:
 		parts = [p for p in (self._lower(expr), *restrict) if p is not None]
@@ -933,6 +1156,8 @@ class Selection:
 	def _column_values(self, result: _Result, column: str) -> list[Any]:
 		"""One index column's value for each thing in ``result`` (own or a parent's)."""
 		level = result.level
+		if result.frame is not None and column.startswith(("seg.", "win.")):
+			return [None if isinstance(v, float) and np.isnan(v) else v for v in result.frame[column].tolist()]
 		if level == "subject":
 			summary = self._resolver.summary
 			if column == "sub" or summary is None:
@@ -951,7 +1176,7 @@ class Selection:
 			subjects = _Result("subject", [sub for sub, _ in sessions])
 			return self._column_values(subjects, column)
 		out: list[Any] = []
-		family = FAMILY.get(level)
+		family = "ch" if level == "segment" else FAMILY.get(level)  # a segment's chunks are its channels' rows
 		for part, idx in result.chunks:
 			table, _, sub, context = part
 			rows = idx
@@ -1016,10 +1241,10 @@ class Selection:
 				for i, kind in zip(rows, table.values("kind", rows)):
 					path = table.paths[i]
 					yield result.view_of(path.split("/", 1)[0], path, kind)
-		else:
-			frame = self.df
-			for record in frame.to_dict("records"):
-				yield Child(record.pop("recording"), int(record.pop("index")), {str(k): v for k, v in record.items()})
+		else:  # channels and events by their index in the recording; windows and segments by window
+			at = "window" if result.level in _MEASURED else "index"
+			for record in self.df.to_dict("records"):
+				yield Child(record.pop("recording"), int(record.pop(at)), {str(k): v for k, v in record.items()})
 
 	def first(self) -> Any:
 		"""The first one, or None."""
@@ -1038,6 +1263,13 @@ class Selection:
 			data["subject"], data["session"] = [s for s, _ in result.keys], [v for _, v in result.keys]
 		elif level == "recording":
 			data["path"] = list(result.keys)
+		elif level == "segment":
+			data["recording"] = [k[0] for k in result.keys]
+			data["channel"] = [k[1] for k in result.keys]
+			data["channel_name"] = self._column_values(result, "ch.name")
+			data["window"] = [k[2] for k in result.keys]
+		elif level == "window":
+			data["recording"], data["window"] = [k[0] for k in result.keys], [k[1] for k in result.keys]
 		else:
 			data["recording"] = [p for p, _ in result.keys]
 			data["index"] = [i for _, i in result.keys]
@@ -1052,6 +1284,28 @@ class Selection:
 	def df(self) -> "pd.DataFrame":
 		""":meth:`to_df` with the original names."""
 		return self.to_df()
+
+	def spans(self) -> "pd.DataFrame":
+		"""Windows (or one channel's segments) that follow each other, merged into time
+		intervals: recording, (channel,) start, stop, and how many windows each spans."""
+		import pandas as pd
+		result = self._run()[0]
+		if result.frame is None:
+			raise ValidationError("spans() merges windows or segments: end the chain with .windows() or .segments()")
+		starts, stops = result.frame["win.start"], result.frame["win.stop"]
+		rows: list[dict[str, Any]] = []
+		for i in sorted(range(len(result.keys)), key=lambda i: result.keys[i]):
+			key = result.keys[i]
+			group, window = key[:-1], key[-1]
+			last = rows[-1] if rows else None
+			if last is not None and last["_group"] == group and last["_last"] + 1 == window:
+				last.update(stop=float(stops[i]), windows=last["windows"] + 1, _last=window)
+			else:
+				rows.append({"_group": group, "_last": window, "recording": key[0],
+							 **({"channel": key[1]} if result.level == "segment" else {}),
+							 "start": float(starts[i]), "stop": float(stops[i]), "windows": 1})
+		columns = ["recording", *(["channel"] if result.level == "segment" else []), "start", "stop", "windows"]
+		return pd.DataFrame([{k: r[k] for k in columns} for r in rows], columns=columns)
 
 	def count(self, by: "Field | str | None" = None) -> "int | dict[Any, int]":
 		"""How many; with ``by``, how many per value of a field (of this level or above)."""
@@ -1095,14 +1349,77 @@ def _sort_key(value: Any) -> tuple[int, Any]:
 	return (0, value) if isinstance(value, (int, float)) and not isinstance(value, bool) else (1, str(value))
 
 
+_SLACK = 1e-6  # per-window statistics are float32: compare the catalog's exact ranges this much wider
+# a segment statistic -> the catalog columns holding its lowest and highest value over a channel's windows
+_BOUNDS = {"seg.max": (None, "ch.data.max"), "seg.min": ("ch.data.min", None),
+		   "seg.rms": ("ch.data.window_rms_min", "ch.data.window_rms_max"),
+		   "seg.mean": ("ch.data.window_mean_min", "ch.data.window_mean_max")}
+
+
+def _weaken(expr: Any) -> Any:
+	"""What must hold of a channel (with ``Q``: of a recording) for a segment of it to
+	match, from the catalog's ranges; None when nothing can be said. Never rules out a
+	segment that matches."""
+	if expr is None:
+		return None
+	if isinstance(expr, And):
+		parts = [w for p in expr.parts if (w := _weaken(p)) is not None]
+		return None if not parts else parts[0] if len(parts) == 1 else And(tuple(parts))
+	if isinstance(expr, Or):
+		parts = [_weaken(p) for p in expr.parts]
+		return None if any(p is None for p in parts) else Or(tuple(parts))
+	if isinstance(expr, Not):
+		return None if _measured(expr) else expr
+	if isinstance(expr, Q):  # a window's segments, one per channel: k matching need k channels that may match
+		if expr.mode == "any":
+			return Quant("ch", "any", _weaken(expr.part))
+		if expr.mode == "count" and expr.op in (">", ">=") and not _holds(expr, np.zeros(1, dtype=np.int64))[0]:
+			return Quant("ch", "count", _weaken(expr.part), expr.op, expr.k)
+		return None
+	if isinstance(expr, (Cmp, Exists)) and expr.column.startswith(("seg.", "win.")):
+		low, high = _BOUNDS.get(expr.column, (None, None))
+		if not isinstance(expr, Cmp) or not isinstance(expr.value, (int, float)) or isinstance(expr.value, bool) \
+				or expr.op not in ("<", "<=", ">", ">=", "=="):
+			return None
+		value = expr.value
+		below, above = value - abs(value) * _SLACK, value + abs(value) * _SLACK
+		need = []
+		if expr.op in (">", ">=", "==") and high:
+			need.append(Cmp(high, ">=", below))
+		if expr.op in ("<", "<=", "==") and low:
+			need.append(Cmp(low, "<=", above))
+		return None if not need else need[0] if len(need) == 1 else And(tuple(need))
+	return expr
+
+
+def _measured(expr: Any) -> bool:
+	if isinstance(expr, Q):
+		return True
+	if isinstance(expr, (Cmp, Exists)):
+		return expr.column.startswith(("seg.", "win."))
+	if isinstance(expr, Not):
+		return _measured(expr.part)
+	return isinstance(expr, (And, Or)) and any(_measured(p) for p in expr.parts)
+
+
+def _frame(pieces: dict[str, list[np.ndarray]], names: list[str]) -> dict[str, Any]:
+	frame: dict[str, Any] = {k: (np.concatenate(v) if v else np.zeros(0)) for k, v in pieces.items()}
+	for k in ("part", "row", "child"):
+		if k in frame:
+			frame[k] = frame[k].astype(np.intp)
+	frame["path"] = np.array(names, dtype=object)
+	return frame
+
+
 def _take(result: _Result, order: np.ndarray) -> _Result:
 	"""``result`` reordered (and cut) to ``order``: one chunk per thing, in that order."""
 	keys = [result.keys[i] for i in order]
+	frame = None if result.frame is None else {k: v[order] for k, v in result.frame.items()}
 	if not result.chunks:
-		return _Result(result.level, keys, [], result.view_of, result.plan)
+		return _Result(result.level, keys, [], result.view_of, result.plan, frame)
 	flat = [(part, idx[j]) for part, idx in result.chunks for j in range(len(idx))]
 	chunks = [(flat[i][0], np.array([flat[i][1]])) for i in order]
-	return _Result(result.level, keys, chunks, result.view_of, result.plan)
+	return _Result(result.level, keys, chunks, result.view_of, result.plan, frame)
 
 
 class Aliases:

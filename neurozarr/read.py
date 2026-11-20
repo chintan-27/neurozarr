@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import os
 import sys
 import threading
@@ -675,6 +676,15 @@ class RecordingView:
 		while len(self._chunks) > 3 + _PREFETCH:
 			self._chunks.popitem(last=False)
 
+	def window_stats(self) -> "tuple[np.ndarray, float] | None":
+		"""Each channel's statistics per window, as stored when the recording was written:
+		an array (min, max, mean, rms) x channel x window, float32, in physical units, and
+		the window length in seconds. None if they were not kept."""
+		where, found = inline_window_stats(self.meta)
+		if where != "array":
+			return found
+		return np.asarray(cast(zarr.Array, self._group["stats"])[...]), float(self.meta["_neurozarr_stats"]["window_s"])
+
 	def channels(self) -> pd.DataFrame:
 		"""Read the channels table stored alongside this recording.
 
@@ -922,10 +932,22 @@ def _is_recording(node: zarr.Group) -> bool:
 	return isinstance(child, zarr.Array) and child.attrs.asdict().get("_neurozarr_item_type") != "array"
 
 
+def inline_window_stats(meta: dict[str, Any]) -> "tuple[str, tuple[np.ndarray, float] | None]":
+	"""A recording's per-window statistics from its attrs alone: ("inline", them), ("none",
+	None) if it has none, or ("array", None) if they are in the array beside its data."""
+	stats = meta.get("_neurozarr_stats")
+	if not isinstance(stats, dict) or not isinstance(stats.get("window_s"), (int, float)):
+		return "none", None
+	if not isinstance(stats.get("windows"), str):
+		return "array", None
+	values = np.frombuffer(base64.b64decode(stats["windows"]), dtype="<f4").reshape(4, len(meta["ch_names"]), -1)
+	return "inline", (values, float(stats["window_s"]))
+
+
 # A recording's own facade children -- reachable via RecordingView.channels()/
 # .events(), never as independent top-level items, so the sibling scan below
 # must not re-yield them.
-_RECORDING_OWN_CHILDREN = frozenset({"data", "events", "channels"})
+_RECORDING_OWN_CHILDREN = frozenset({"data", "events", "channels", "stats"})
 
 
 def views_in(root: zarr.Group, base_path: str = "",

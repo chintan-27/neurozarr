@@ -43,7 +43,9 @@ def test_only_the_touched_chunk_is_rewritten(store, raw_calibrated):
 	values, _ = rec.data(start=250, stop=251)
 	rec.write(values + rec.meta["data_scale"][0], start=250)
 	changed = repo._writers["sub-1"].session.status().updated_chunks
-	assert {tuple(c) for chunks in changed.values() for c in chunks} == {(0, 2)}
+	data = {tuple(c) for path, chunks in changed.items() if path.endswith("/data") for c in chunks}
+	assert data == {(0, 2)}
+	assert {path.rsplit("/", 1)[-1] for path in changed} == {"data"}  # small statistics: inline in its attrs
 
 
 def test_picks_write_only_those_channels(store, raw):
@@ -98,4 +100,4 @@ def test_wide_recordings_are_chunked_in_channel_blocks(store, blosc):
 	assert np.array_equal(one[0], got[100])
 	rec.write(np.full((1, 3), 1e-5), start=600, picks=[100])  # channel 100: block 1; sample 600: chunk 1
 	changed = repo._writers["sub-1"].session.status().updated_chunks
-	assert {tuple(c) for chunks in changed.values() for c in chunks} == {(1, 1)}
+	assert {tuple(c) for path, chunks in changed.items() if path.endswith("/data") for c in chunks} == {(1, 1)}

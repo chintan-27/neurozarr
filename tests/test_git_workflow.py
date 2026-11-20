@@ -200,7 +200,7 @@ def test_a_correction_writes_only_the_chunks_it_changes(tmp_path):
 	fixed._data[0, 3 * 65536 + 7] += 1e-3  # one sample, in the fourth chunk
 	repo.subject("sub-01").visit("ses-1").add_recording(fixed, task="long", existing="replace")
 	repo.commit("correct one sample")
-	assert len(chunks() - before) == 1
+	assert len(chunks() - before) == 2  # the one data chunk, and the statistics (that second's changed)
 	rec = Repo.open(str(store)).subject("sub-01").visit("ses-1").recording(task="long")
 	assert np.allclose(rec.data()[0], fixed.get_data(), atol=1e-12)
 	assert np.allclose(Repo.open(str(store)).get(rec.path, version=first).data()[0], raw.get_data(), atol=1e-12)
