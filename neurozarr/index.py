@@ -275,20 +275,27 @@ def _encode_columns(paths: list[str], columns: dict[str, Column], header: dict[s
 		sink += data + b"\0" * (-len(data) % 8)
 		return entry
 
-	def described(cols: dict[str, Column], sink: bytearray = body, family: str | None = None) -> dict[str, Any]:
-		return {name: {"type": kind, **({"values": dictionary} if kind == "cat" else {}), **put(array, sink, family)}
-				for name, (kind, array, dictionary) in sorted(cols.items())}
+	def described(cols: dict[str, Column], family: str | None = None) -> dict[str, Any]:
+		out = {}
+		for name, (kind, array, dictionary) in sorted(cols.items()):
+			# per-window ranges in a part of their own: only a segment search reads them (as
+			# part of the channels they made a first channel query 40% slower)
+			tag = None if family is None else f"{family}_windows" if name.startswith("data.window_") else family
+			sink = body if tag is None else bodies.setdefault(tag, bytearray())
+			out[name] = {"type": kind, **({"values": dictionary} if kind == "cat" else {}), **put(array, sink, tag)}
+		return out
 
 	spec = described(columns)
 	extra = {name: put(array) for name, array in (buffers or {}).items()}
 	kids: dict[str, Any] = {}
 	for family, (offsets, cols) in sorted((children or {}).items()):
-		sink, tag = (bodies.setdefault(family, bytearray()), family) if split else (body, None)
-		kids[family] = {"offsets": put(offsets, sink, tag), "columns": described(cols, sink, tag)}
-		if split:
-			kids[family]["digest"] = digest(bytes(sink))
+		tag = family if split else None
+		kids[family] = {"offsets": put(offsets, body if tag is None else bodies.setdefault(tag, bytearray()), tag),
+						"columns": described(cols, tag)}
+	parts = {tag: digest(bytes(b)) for tag, b in sorted(bodies.items())}
 	head = json.dumps({"n": len(paths), "paths": paths, "columns": spec, "buffers": extra,
-					   **({"children": kids} if kids else {}), **(header or {})}, separators=(",", ":")).encode()
+					   **({"children": kids} if kids else {}), **({"parts": parts} if parts else {}), **(header or {})},
+					  separators=(",", ":")).encode()
 	return _MAGIC + struct.pack("<Q", len(head)) + head + bytes(body), {f: bytes(b) for f, b in bodies.items()}
 
 
@@ -317,7 +324,8 @@ class Table:
 		if body is None:
 			if self._load is None:
 				raise ValueError(f"index part {family!r} is stored apart and this table has no loader")
-			body = self._cache[("body", family)] = memoryview(self._load(family, self.header["children"][family]["digest"]))
+			key = (self.header.get("parts") or {}).get(family) or self.header["children"][family]["digest"]  # or older layout
+			body = self._cache[("body", family)] = memoryview(self._load(family, key))
 		return cast(memoryview, body)
 
 	@property

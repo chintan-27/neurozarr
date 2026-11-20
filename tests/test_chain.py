@@ -205,3 +205,17 @@ def test_one_version_per_chain(tmp_path):
 	assert len(chain) == 1  # pinned when the chain started
 	assert len(Repo.open(store).select.recordings()) == 2
 	assert len(Repo.open(store).select.at(first).recordings()) == 1
+
+
+def test_a_value_no_one_has_is_flagged(repo):
+	with pytest.warns(UserWarning, match="did you mean 'rest'"):
+		chain = repo.select.recordings(recording.task == "rset")
+	assert len(chain) == 0
+	with pytest.warns(UserWarning, match="did you mean 'bad'"):
+		repo.select.channels(channel.status.isin(["bda"]))
+	with pytest.warns(UserWarning, match="'F'"):
+		repo.select.subjects(subject.sex == "f")
+	import warnings
+	with warnings.catch_warnings():
+		warnings.simplefilter("error")
+		repo.select.recordings(recording.task == "rest", session.site == "A")  # real values: quiet

@@ -22,6 +22,7 @@ import ast
 import difflib
 import operator
 import re
+import warnings
 from collections import Counter
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
@@ -566,12 +567,48 @@ class Resolver:
 				exprs.append(Cmp(column, "like", node.value))
 			else:
 				exprs.append(Cmp(column, node.op, self._value(ref, node.value, unit, wanted)))
+		if node.op in ("==", "in"):
+			self._check_values(ref, [c for c, _ in candidates], node.value if node.op == "in" else (node.value,))
 		if len(exprs) == 1:
 			return exprs[0]
 		if node.op == "exists":
 			return Or(tuple(exprs))
 		# whichever the row has, the first one first
 		return Or(tuple(And((*[Not(Exists(c)) for c, _ in candidates[:i]], e)) if i else e for i, e in enumerate(exprs)))
+
+	def _known_values(self, column: str) -> list[str] | None:
+		"""Every text value a column takes in this version, when the summary knows them all."""
+		if self.summary is None:
+			return None
+		table = self.summary.table
+		if column.startswith("participant."):
+			return sorted({str(v) for v in table.values(column) if v is not None})
+		if column.startswith("session."):
+			key = column[len("session."):]
+			return sorted({str(a[key]) for _, _, a in self.sessions() if a.get(key) is not None})
+		spec = table.header.get("sets", {}).get(column)
+		return list(spec["values"]) if spec and "values" in spec else None  # Bloom filters only: can't list them
+
+	def _check_values(self, ref: Ref, columns: list[str], values: Any) -> None:
+		"""Warn about a text value no row has: most often a typo, which would quietly match nothing."""
+		texts = [v for v in values if isinstance(v, str)]
+		if not texts:
+			return
+		known: set[str] = set()
+		for column in columns:
+			found = self._known_values(column)
+			if found is None:
+				return
+			known.update(found)
+		for value in texts:
+			if value in known:
+				continue
+			lower = {k.lower(): k for k in known}
+			close = [lower[c] for c in difflib.get_close_matches(value.lower(), list(lower), n=3, cutoff=0.6)]
+			hint = f"; did you mean {' or '.join(repr(c) for c in close)}?" if close else ""
+			message = f"no {ref.level} has {ref} == {value!r}{hint}"
+			self.notes[f"{ref} == {value!r}"] = "no such value" + hint
+			warnings.warn(message, UserWarning, stacklevel=5)
 
 	def standard_name(self, level: str, original: str) -> str:
 		for name, entry in self.aliases.get(level, {}).items():

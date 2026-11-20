@@ -201,3 +201,7 @@ def test_channels_and_events_load_only_for_queries_that_name_them(tmp_path, bids
 	assert not [n for n in fetched if n.endswith(("_ch", "_ev"))]
 	assert reader.query("ch.status == 'bad'").paths
 	assert [n for n in fetched if n.endswith(("_ch", "_ev"))] == ["_packed_ch"]
+	assert "_packed_ch_windows" not in fetched  # per-window ranges: only for segment searches
+	from neurozarr import segment
+	reader.select.segments(segment.data.rms > 1e-6).ids
+	assert "_packed_ch_windows" in fetched

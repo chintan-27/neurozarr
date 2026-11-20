@@ -213,8 +213,8 @@ def inspect_store(target: object) -> ValidationReport:
 					continue
 				packed = Table.decode(packed_blob, repo._part_loader(name, None))
 				try:
-					for family in packed.families:
-						packed.child_offsets(family)  # fetches and checks each split-off part
+					for part in packed.header.get("parts") or {f: None for f in packed.families}:
+						packed._body_of(part)  # fetches and checks each split-off part
 				except StoreIntegrityError as exc:
 					report.add(_issue("store.corrupt_packed_index", Severity.ERROR, str(exc), str(target)))
 					continue
