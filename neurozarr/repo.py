@@ -216,6 +216,7 @@ class Repo:
 		# state, so it bypasses these via _fetch_manifest/_fetch_dataset_root.
 		self._manifest_cache: dict[str | None, StoreManifest | None] = {}
 		self._root_cache: dict[tuple[str, str | None], zarr.Group] = {}
+		self._icechunk_reads = False  # True: read every subject through Icechunk itself (doctor's check)
 		self._summary_cache: dict[str | None, nzindex.Summary | None] = {}
 		self._snapshot_cache: dict[str | None, str | None] = {}  # version -> _dataset snapshot read directly
 		self._seen_tip: str | None = None  # the branch tip the cached reads came from
@@ -1343,10 +1344,23 @@ class Repo:
 	def _fetch_subject_root(self, sub_id: str, version: str | None) -> zarr.Group:
 		Entities(sub_id)
 		manifest = self._manifest(version)
+		if manifest is not None and sub_id not in manifest.subject_snapshots:
+			raise KeyError(f"dataset version has no subject {sub_id!r}")
+		repo_dir = direct.local_repo(self.target, sub_id)
+		if manifest is not None and repo_dir is not None and not self._icechunk_reads:
+			from ._snapstore import SnapshotStore
+			snapshot = manifest.subject_snapshots[sub_id]
+
+			def through_icechunk() -> Any:
+				store = self._icechunk_repo(sub_id).readonly_session(snapshot_id=snapshot).store
+				direct.register(store, self.target, sub_id)
+				return store
+			try:  # local: read the version's files directly (~2 ms cold vs ~45 ms through Icechunk)
+				return zarr.open_group(store=SnapshotStore(repo_dir, snapshot, through_icechunk), mode="r", zarr_format=3)
+			except direct.Unsupported:
+				pass
 		repo = self._icechunk_repo(sub_id)
 		if manifest is not None:
-			if sub_id not in manifest.subject_snapshots:
-				raise KeyError(f"dataset version has no subject {sub_id!r}")
 			session = repo.readonly_session(snapshot_id=manifest.subject_snapshots[sub_id])
 		else:  # legacy 0.1 store: version names belonged to each subject repo
 			session = repo.readonly_session(tag=version) if version and version in repo.list_tags() \
@@ -1546,8 +1560,11 @@ class Repo:
 		if found is not None and codec is not None:
 			document = found["array"]
 			grid = document["chunk_grid"]["configuration"]["chunk_shape"]
-			return nzread.decode_refs(found["repo"], found["refs"], coords, codec, np.dtype(document["data_type"]),
-									  (int(grid[0]), int(grid[1])), tuple(document["shape"]), document.get("fill_value", 0))
+			try:
+				return nzread.decode_refs(found["repo"], found["refs"], coords, codec, np.dtype(document["data_type"]),
+										  (int(grid[0]), int(grid[1])), tuple(document["shape"]), document.get("fill_value", 0))
+			except direct.Unsupported:  # a chunk the direct reader can't serve (virtual): through zarr
+				pass
 		return nzread.decode_chunks(self.get(path, version).array, coords)
 
 	def _layout_index(self, version: str | None) -> tuple[dict[str, int], dict[str, str]]:
@@ -1639,7 +1656,7 @@ class Repo:
 			return None
 		return {"repo": repo_dir, "attrs": attrs, "array": document, "refs": refs}
 
-	def _data_refs(self, path: str, version: str | None) -> "dict[tuple[int, ...], Any] | None":
+	def _data_refs(self, path: str, version: str | None) -> "direct.Refs | None":
 		"""Where each chunk of a recording's data is (local stores only; else None)."""
 		sub_id, _, rel = path.partition("/")
 		manifest = self._manifest(version)

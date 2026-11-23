@@ -8,13 +8,14 @@ recordings read ahead -- and cuts each window out in physical units.
 """
 
 import os
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from . import direct
 from . import read as nzread
 from .errors import ValidationError
 
@@ -142,7 +143,7 @@ class ReadPlan:
 	or iterate for ``(info, values)`` one window at a time in bounded memory."""
 
 	def __init__(self, pieces: list[Piece], layouts: dict[str, Layout], dtype: Any = None, edges: str = "pad",
-				 stored: "Callable[[str], dict[tuple[int, ...], Any] | None] | None" = None,
+				 stored: "Callable[[str], Mapping[tuple[int, ...], Any] | None] | None" = None,
 				 direct: "Callable[[str], dict[str, Any] | None] | None" = None, label: str = "",
 				 version: str | None = None, hooks: Any = None):
 		if edges not in ("pad", "clip", "drop"):
@@ -196,7 +197,10 @@ class ReadPlan:
 				if refs is None:
 					known = False
 				else:
-					stored += sum(len(r) if isinstance(r, bytes) else int(r[2]) for c in coords if (r := refs.get(c)) is not None)
+					try:
+						stored += sum(len(r) if isinstance(r, bytes) else int(r[2]) for c in coords if (r := refs.get(c)) is not None)
+					except direct.Unsupported:
+						known = False
 		padded = sum(1 for p in self.pieces if p.start < 0 or p.stop > self.layouts[p.recording].shape[1])
 		return PlanExplanation(
 			len(self.pieces), len(chunks), sum(len(c) for c in chunks.values()),
@@ -211,11 +215,14 @@ class ReadPlan:
 			meta, document = found["attrs"], found["array"]
 			scale, offset = meta.get("data_scale"), meta.get("data_offset")
 			grid = document["chunk_grid"]["configuration"]["chunk_shape"]
-			decoded = nzread.decode_refs(found["repo"], found["refs"], coords, codec, np.dtype(document["data_type"]),
-										 (int(grid[0]), int(grid[1])), tuple(document["shape"]),
-										 document.get("fill_value", 0)) if coords else {}
-			return (None if scale is None else np.asarray(scale, dtype=np.float64),
-					None if offset is None else np.asarray(offset, dtype=np.float64), decoded)
+			try:
+				decoded = nzread.decode_refs(found["repo"], found["refs"], coords, codec, np.dtype(document["data_type"]),
+											 (int(grid[0]), int(grid[1])), tuple(document["shape"]),
+											 document.get("fill_value", 0)) if coords else {}
+				return (None if scale is None else np.asarray(scale, dtype=np.float64),
+						None if offset is None else np.asarray(offset, dtype=np.float64), decoded)
+			except direct.Unsupported:  # a chunk the direct reader can't serve (virtual): through zarr
+				pass
 		view = self.layouts[path].view()
 		meta = view.meta
 		scale, offset = meta.get("data_scale"), meta.get("data_offset")

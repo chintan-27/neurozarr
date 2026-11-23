@@ -54,6 +54,7 @@ def verify(source: "str | Path", store: "str | Path | icechunk.Storage",
 	from .read import RecordingView, _table_df
 
 	repo = Repo.open(store)
+	repo._icechunk_reads = True  # compare what Icechunk itself reads, not neurozarr's direct reader
 	problems: list[str] = []
 	checked = 0
 	roots: dict[str, "zarr.Group | None"] = {}

@@ -27,7 +27,7 @@ import json
 import os
 import struct
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Mapping
 def _decompress(data: bytes) -> bytes:
 	"""zstd: the standard library's from Python 3.14, else numcodecs' (zarr depends on it)."""
 	try:
@@ -102,6 +102,14 @@ def node_json(repo: Path, snapshot_id: str, path: str) -> dict[str, Any] | None:
 		raise Unsupported(f"{repo}/{path}: {exc}") from exc
 
 
+def paths(repo: Path, snapshot_id: str) -> list[str]:
+	"""Every node's path in one version ("/" is the root)."""
+	try:
+		return _snapshot(repo, snapshot_id).paths()
+	except Exception as exc:  # noqa: BLE001
+		raise Unsupported(f"{repo}: {exc}") from exc
+
+
 def node_attrs(repo: Path, snapshot_id: str, path: str) -> dict[str, Any] | None:
 	"""The zarr attributes of node ``path`` (None: no such node in this version)."""
 	document = node_json(repo, snapshot_id, path)
@@ -134,17 +142,20 @@ def blob(repo: Path, snapshot_id: str, path: str) -> bytes | None:
 		raise Unsupported(f"{repo}/{path}: {exc}") from exc
 
 
-def chunk_refs(store: Any, path: str) -> "tuple[Path, dict[tuple[int, ...], Chunk]] | None":
+def chunk_refs(store: Any, path: str) -> "tuple[Path, Refs] | None":
 	"""Where each chunk of an array is: (repository, chunk index -> (file, offset, length)
 	or the bytes of an inline chunk), or None when its chunks can't be found here."""
-	repo = getattr(store, _ATTR, None)
+	snapshot_id = getattr(store, "snapshot_id", None)  # a SnapshotStore
+	repo = getattr(store, "repo", None) if snapshot_id is not None else getattr(store, _ATTR, None)
 	if repo is None:
 		return None
 	try:
-		session = store.session
-		if not session.read_only:
-			return None
-		snap = _snapshot(repo, session.snapshot_id)
+		if snapshot_id is None:
+			session = store.session
+			if not session.read_only:
+				return None
+			snapshot_id = session.snapshot_id
+		snap = _snapshot(repo, snapshot_id)
 		node = snap.node("/" + path.strip("/"))
 		if node is None:
 			return None
@@ -154,7 +165,7 @@ def chunk_refs(store: Any, path: str) -> "tuple[Path, dict[tuple[int, ...], Chun
 		return None
 
 
-def array_refs(repo: Path, snapshot_id: str, path: str) -> "dict[tuple[int, ...], Chunk] | None":
+def array_refs(repo: Path, snapshot_id: str, path: str) -> "Refs | None":
 	"""Where each chunk of the array at ``path`` is, in one version (None: no such node)."""
 	try:
 		snap = _snapshot(repo, snapshot_id)
@@ -303,6 +314,15 @@ class _Snapshot:
 			raise ValueError(f"snapshot {snapshot_id}: its id field does not match its name")
 
 		self._nodes: dict[str, _Table | None] = {}  # a file never changes: each lookup done once
+		# each array's chunk refs, parsed once: a scan asks again for every chunk it reads
+		# (226 times over one CHB-MIT recording, a quarter of the scan)
+		self.refs: dict[bytes, Refs] = {}
+		self._paths: list[str] | None = None
+
+	def paths(self) -> list[str]:
+		if self._paths is None:
+			self._paths = [_need(t.raw(1)).decode() for t in self.root.tables(2)]  # Snapshot.nodes -> NodeSnapshot.path
+		return self._paths
 
 	def node(self, path: str) -> _Table | None:
 		found = self._nodes.get(path, _MISSING)
@@ -338,29 +358,91 @@ def _manifest(repo: Path, manifest_id: str) -> _Table:
 		return cast(_Table, _FILES[key])
 
 
-def _refs(repo: Path, snap: _Snapshot, node: _Table) -> dict[tuple[int, ...], Chunk]:
+def _ref_of(ref: _Table) -> "tuple[tuple[int, ...], Chunk]":
+	start, n = ref.vector(0)  # ChunkRef.index
+	index = struct.unpack_from(f"<{n}I", ref.b, start)
+	inline = ref.raw(1)
+	chunk_id = ref.struct_bytes(4, 12)
+	if inline is not None:
+		return index, inline
+	if chunk_id is not None:
+		return index, (_b32(chunk_id), ref.scalar(2, "<Q"), ref.scalar(3, "<Q"))
+	raise Unsupported("virtual chunks")  # location / compressed_location: a virtual ref
+
+
+class Refs(Mapping[tuple[int, ...], Chunk]):
+	"""An array's chunk refs, looked up one at a time: Icechunk keeps each manifest's refs
+	sorted by chunk index, so a read binary-searches the few it needs. Parsing them all
+	first took 280 ms for a 28,000-chunk recording (a DANDI one), for a 1 s window that
+	needs about a dozen. Iterating or len() parses everything, once."""
+
+	def __init__(self, arrays: list[_Table]):
+		self._arrays = arrays  # each manifest's ArrayManifest for this array
+		self._found: dict[tuple[int, ...], Chunk | None] = {}
+		self._all: dict[tuple[int, ...], Chunk] | None = None
+		# a binary search costs ~log2(n) ref decodes: past n/16 lookups, parsing all is cheaper
+		self._budget = sum(array.vector(1)[1] for array in arrays) // 16
+
+	def get(self, index: Any, default: Any = None) -> Any:
+		index = tuple(index)
+		if self._all is None and len(self._found) >= self._budget:
+			self._every()
+		if self._all is not None:
+			return self._all.get(index, default)
+		if index not in self._found:
+			self._found[index] = self._search(index)
+		found = self._found[index]
+		return default if found is None else found
+
+	def _search(self, index: tuple[int, ...]) -> Chunk | None:
+		for array in self._arrays:
+			at, n = array.vector(1)  # ArrayManifest.refs
+			lo, hi = 0, n
+			while lo < hi:
+				mid = (lo + hi) // 2
+				ref = array.table_at(1, mid)
+				start, k = ref.vector(0)
+				here = struct.unpack_from(f"<{k}I", ref.b, start)
+				if here < index:
+					lo = mid + 1
+				elif here > index:
+					hi = mid
+				else:
+					return _ref_of(ref)[1]
+		return None
+
+	def __getitem__(self, index: tuple[int, ...]) -> Chunk:
+		found = self.get(index, _MISSING)
+		if found is _MISSING:
+			raise KeyError(index)
+		return cast(Chunk, found)
+
+	def _every(self) -> dict[tuple[int, ...], Chunk]:
+		if self._all is None:
+			self._all = dict(_ref_of(ref) for array in self._arrays for ref in array.tables(1))
+		return self._all
+
+	def __iter__(self) -> Iterator[tuple[int, ...]]:
+		return iter(self._every())
+
+	def __len__(self) -> int:
+		return len(self._every())
+
+
+def _refs(repo: Path, snap: _Snapshot, node: _Table) -> Refs:
 	"""Every chunk ref of an array node, from the manifests its snapshot entry names."""
 	if node.scalar(3, "<B") != _ARRAY:  # NodeSnapshot.node_data_type
 		raise Unsupported("not an array")
 	node_id = _need(node.struct_bytes(0, 8))
-	data_at = node.ref(4)  # NodeSnapshot.node_data
-	if data_at is None:
-		raise ValueError("array node without data")
-	refs: dict[tuple[int, ...], Chunk] = {}
-	for manifest_ref in _Table(node.b, data_at).tables(2):  # ArrayNodeData.manifests
-		man = _manifest(repo, _b32(_need(manifest_ref.struct_bytes(0, 12))))
-		array = _find(man, 1, node_id, lambda t: t.struct_bytes(0, 8))  # Manifest.arrays, by node id
-		if array is None:
-			continue
-		for ref in array.tables(1):  # ArrayManifest.refs
-			start, n = ref.vector(0)  # ChunkRef.index
-			index = struct.unpack_from(f"<{n}I", ref.b, start)
-			inline = ref.raw(1)
-			chunk_id = ref.struct_bytes(4, 12)
-			if inline is not None:
-				refs[index] = inline
-			elif chunk_id is not None:
-				refs[index] = (_b32(chunk_id), ref.scalar(2, "<Q"), ref.scalar(3, "<Q"))
-			else:  # location / compressed_location: a virtual ref
-				raise Unsupported("virtual chunks")
-	return refs
+	if node_id not in snap.refs:
+		data_at = node.ref(4)  # NodeSnapshot.node_data
+		if data_at is None:
+			raise ValueError("array node without data")
+		arrays = []
+		for manifest_ref in _Table(node.b, data_at).tables(2):  # ArrayNodeData.manifests
+			man = _manifest(repo, _b32(_need(manifest_ref.struct_bytes(0, 12))))
+			array = _find(man, 1, node_id, lambda t: t.struct_bytes(0, 8))  # Manifest.arrays, by node id
+			if array is not None:
+				arrays.append(array)
+		snap.refs[node_id] = Refs(arrays)
+	return snap.refs[node_id]

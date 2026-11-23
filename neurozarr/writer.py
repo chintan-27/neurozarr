@@ -293,6 +293,22 @@ def stats_window(codec: "CodecConfig", sfreq: Any) -> int:
 # second recordings (16 channels x 10 windows: 2.5 KB); HBN EEG's (~600 KB) cost nothing.
 INLINE_WINDOWS_BYTES = 4096
 
+# On local disk, replay writes chunks in order (time within channel block), 8 at a time.
+# Written up to 512 at once, the files of one recording landed scattered on disk (median
+# gap ~3,000-94,000 blocks vs ~105 in order) and a cold read of them took 2x as long
+# (1.6 vs 0.75 s, 226 CHB-MIT chunks). Object storage keeps the big batches: there each
+# write is a request, and placement means nothing.
+ORDERED_BATCH = 8
+
+
+def _chunk_order(key: str) -> tuple[str, tuple[int, ...]]:
+	"""``"eeg/run-1/data/c/0/12"`` -> ``("eeg/run-1/data", (0, 12))``: numeric chunk order."""
+	head, sep, tail = key.rpartition("/c/")
+	try:
+		return (head, tuple(int(i) for i in tail.split("/"))) if sep else (key, ())
+	except ValueError:
+		return (key, ())
+
 
 def stats_attr(stats: ChannelStats, scale: "np.ndarray | None", offset: "np.ndarray | None",
 			   sfreq: Any) -> tuple[dict[str, Any], np.ndarray | None]:
@@ -338,6 +354,70 @@ def stats_of_array(array: zarr.Array, attrs: dict[str, Any], window: int = 0) ->
 	for start in range(0, array.shape[-1], step):
 		stats.add(np.asarray(array[:, start:start + step]))
 	return stats
+
+
+def _restat_touched(recording: zarr.Group, array: zarr.Array, attrs: dict[str, Any], written: slice,
+					channels: list[int] | None) -> bool:
+	"""After a correction: recompute the per-second statistics of the seconds and channels
+	it touched (read back exactly), and those channels' whole-recording ones from the
+	per-second ones. False (nothing done) when the recording has no per-second statistics.
+
+	Re-reading the whole recording instead took 70 s for 10 s of one DANDI channel. The
+	edited channels' whole-recording values now come from float32 per-second ones: ~1e-7
+	relative, not float64-exact; a window with NaN samples is weighted as if full."""
+	from .read import inline_window_stats
+	old = attrs.get(STATS_ATTR)
+	if not isinstance(old, dict):
+		return False
+	window = old.get("window_samples")
+	where, found = inline_window_stats(attrs)
+	if not isinstance(window, int) or window <= 0 or where == "none":
+		return False
+	if where == "array":
+		stored = recording.get(WINDOWS)
+		if not isinstance(stored, zarr.Array):
+			return False
+		windows = np.array(stored[...], dtype=np.float32)
+	else:
+		stored = None
+		assert found is not None
+		windows = np.array(found[0], dtype=np.float32)
+	n_channels, n = array.shape
+	rows = list(range(n_channels)) if channels is None else sorted(set(channels))
+	first, last = written.start // window, (written.stop - 1) // window
+	a, b = first * window, min(n, (last + 1) * window)
+	stats = ChannelStats(len(rows), window)
+	stats.add(np.asarray(array.get_orthogonal_selection((np.asarray(rows), slice(a, b)))))
+	scale, offset = scale_offset(attrs)
+	pick = (lambda v: None if v is None else v[rows])
+	windows[:, rows, first:last + 1] = stats.windows(pick(scale), pick(offset))
+
+	lengths = np.full(windows.shape[2], window, dtype=np.float64)
+	lengths[-1] = n - (windows.shape[2] - 1) * window
+	low, high, mean, rms = windows[:, rows].astype(np.float64)
+	with warnings.catch_warnings(), np.errstate(invalid="ignore", divide="ignore"):
+		warnings.simplefilter("ignore", RuntimeWarning)  # a channel with no counted window: NaN
+		weight = np.where(np.isfinite(mean), lengths, 0.0)
+		new = {"min": np.nanmin(low, axis=1), "max": np.nanmax(high, axis=1),
+			   "mean": np.nansum(mean * weight, axis=1) / weight.sum(axis=1),
+			   "rms": np.sqrt(np.nansum(rms * rms * weight, axis=1) / weight.sum(axis=1)),
+			   "window_rms_min": np.nanmin(rms, axis=1), "window_rms_max": np.nanmax(rms, axis=1),
+			   "window_mean_min": np.nanmin(mean, axis=1), "window_mean_max": np.nanmax(mean, axis=1)}
+	summary = dict(old)
+	for key, values in new.items():
+		if key in summary:
+			column = list(summary[key])
+			for i, row in enumerate(rows):
+				column[row] = float(values[i]) if np.isfinite(values[i]) else None
+			summary[key] = column
+	if where == "inline":
+		summary["windows"] = base64.b64encode(windows.astype("<f4").tobytes()).decode()
+	else:  # only the touched slice: the new version stores just the chunks it lands in
+		assert stored is not None
+		stored.set_orthogonal_selection((slice(None), np.asarray(rows), slice(first, last + 1)),
+										windows[:, rows, first:last + 1])
+	util.set_attrs(recording, {STATS_ATTR: summary})
+	return True
 
 
 def scale_offset(attrs: dict[str, Any]) -> "tuple[np.ndarray | None, np.ndarray | None]":
@@ -889,13 +969,13 @@ class Writer:
 			array.set_orthogonal_selection((np.asarray(channels), window), values)
 		recording = cast(zarr.Group, group[name])
 		attrs = recording.attrs.asdict()
-		# ponytail: re-reads the whole recording; recompute only the touched windows and chunk
-		# columns if corrections of long recordings get slow
-		stats = stats_of_array(array, attrs, stats_window(self._codec, attrs.get("SamplingFrequency")))
-		scale, offset = scale_offset(attrs)
-		summary, windows = stats_attr(stats, scale, offset, attrs.get("SamplingFrequency"))
-		util.set_attrs(recording, {STATS_ATTR: summary})
-		put_windows(recording, windows)
+		if not _restat_touched(recording, array, attrs, window, channels):
+			# no per-second statistics to update from: re-read the whole recording
+			stats = stats_of_array(array, attrs, stats_window(self._codec, attrs.get("SamplingFrequency")))
+			scale, offset = scale_offset(attrs)
+			summary, windows = stats_attr(stats, scale, offset, attrs.get("SamplingFrequency"))
+			util.set_attrs(recording, {STATS_ATTR: summary})
+			put_windows(recording, windows)
 		self._forget("/".join(path), below=False)
 		record_write(values.nbytes)
 		log_mem()
@@ -1000,8 +1080,15 @@ class Writer:
 			store = self._root.store
 			for key in deleted:  # a replaced item's old chunks, before its new ones land
 				await store.delete(key)
+			chunks = keys[len(documents):]
+			if self.snapshot_dir is not None:  # local disk: in chunk order, a few at a time
+				await util.set_many(store, [item(key) for key in documents])
+				ordered = sorted(chunks, key=_chunk_order)
+				for at in range(0, len(ordered), ORDERED_BATCH):
+					await util.set_many(store, [item(key) for key in ordered[at:at + ORDERED_BATCH]])
+				return
 			# two calls: within one, icechunk may land a chunk before its array's document
-			for part in (documents, keys[len(documents):]):
+			for part in (documents, chunks):
 				batch, size = [], 0
 				for key in part:  # up to 512 keys or ~64 MB at a time
 					batch.append(item(key))

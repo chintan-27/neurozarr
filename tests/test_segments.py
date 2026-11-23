@@ -150,3 +150,39 @@ def test_a_correction_shows_up_and_windows_can_be_turned_off(tmp_path):
 	reader = Repo.open(off)
 	assert reader.get("sub-1/ses-1/ieeg/task-rest").window_stats() is None
 	assert len(reader.select.windows()) == 0 and len(reader.select.recordings(channel.any(channel.data.max > 0))) == 1
+
+
+@pytest.mark.parametrize("seconds", [10.5, 100.5])  # per-second statistics inline in attrs / in their own array
+def test_a_correction_updates_statistics_as_a_full_recompute_would(tmp_path, seconds, monkeypatch):
+	"""Only the touched seconds are re-read; the result must match recomputing everything."""
+	import neurozarr.writer as nzwriter
+	from neurozarr.writer import ChannelStats, scale_offset, stats_attr, stats_of_array
+	store = str(tmp_path / "s")
+	repo = Repo.init(store)
+	info = mne.create_info(["Fz", "Cz", "Pz"], SFREQ, "eeg")
+	repo.create_subject("sub-1").add_visit("ses-1").add_recording(
+		mne.io.RawArray(_data(3, seconds), info, verbose=False), task="rest", datatype="eeg")
+	repo.commit("one")
+	path = "sub-1/ses-1/eeg/task-rest"
+	writer = Repo.open(store, mode="a")
+	view = writer.get(path)
+	n = view.shape[1]
+	monkeypatch.setattr(nzwriter, "stats_of_array", lambda *a: pytest.fail("re-read the whole recording"))
+	values, _ = view.data(start=150, stop=420, picks="Cz")  # part of seconds 1-4, one channel
+	view.write(values * 3, start=150, picks="Cz")
+	values, _ = view.data(start=n - 30, stop=n)  # the last, partial second, every channel
+	view.write(values[:, ::-1], start=n - 30)
+	writer.commit("corrections")
+	monkeypatch.undo()
+
+	got = Repo.open(store).get(path)
+	assert (got.meta["_neurozarr_stats"].get("windows") is None) == (seconds > 50)  # both layouts covered
+	stats: ChannelStats = stats_of_array(got.array, got.meta, int(SFREQ))
+	scale, offset = scale_offset(got.meta)
+	want, want_windows = stats_attr(stats, scale, offset, SFREQ)
+	have = got.meta["_neurozarr_stats"]
+	for key in ("min", "max", "mean", "rms", "window_rms_min", "window_rms_max", "window_mean_min", "window_mean_max"):
+		assert np.allclose(np.array(have[key], dtype=float), np.array(want[key], dtype=float), rtol=1e-5), key
+	windows, _ = got.window_stats()
+	expected = stats.windows(scale, offset)
+	assert np.allclose(windows, expected, rtol=1e-6, equal_nan=True)

@@ -162,6 +162,7 @@ def inspect_store(target: object) -> ValidationReport:
 	report = ValidationReport()
 	try:
 		repo = Repo.open(target, mode="r")  # type: ignore[arg-type]
+		repo._icechunk_reads = True  # check that Icechunk itself can read each tree
 	except (FileNotFoundError, OSError) as exc:
 		report.add(_issue("store.not_found", Severity.ERROR, str(exc), str(target)))
 		return report

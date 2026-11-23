@@ -7,7 +7,7 @@ import sys
 import threading
 from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor
-from typing import TYPE_CHECKING, Any, Callable, Iterator, NamedTuple, cast
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Mapping, NamedTuple, cast
 
 import numpy as np
 
@@ -106,6 +106,17 @@ def _direct_codec(array: zarr.Array) -> Any:
 	return None
 
 
+async def _off_loop(loop: asyncio.AbstractEventLoop, fn: Callable[..., None], *args: Any) -> None:
+	"""Decode on the shared pool, not the event loop. Once Python is exiting, no pool takes
+	new work (a read-ahead still in flight hit this): decode right here instead."""
+	try:
+		future = loop.run_in_executor(_pool(), fn, *args)
+	except RuntimeError:  # "cannot schedule new futures after (interpreter) shutdown"
+		fn(*args)
+		return
+	await future
+
+
 def _block(array: zarr.Array, lo: int, hi: int, span: slice) -> np.ndarray:
 	"""Rows ``lo:hi`` of a time span of a 2-D array, by the direct path when it applies."""
 	codec = _direct_codec(array)
@@ -139,8 +150,11 @@ def _block(array: zarr.Array, lo: int, hi: int, span: slice) -> np.ndarray:
 	coords = [(i, j) for i in range(lo // cr, (hi - 1) // cr + 1) for j in range(start // ct, (stop - 1) // ct + 1)]
 	local = direct.chunk_reader(store, base)
 	if local is not None:  # a local repository: read and decode each chunk in one thread
-		list(_pool().map(lambda ij: place(local(ij), *ij), coords))
-		return out
+		try:
+			list(_pool().map(lambda ij: place(local(ij), *ij), coords))
+			return out
+		except direct.Unsupported:  # a chunk the direct reader can't serve (virtual): through the store
+			pass
 
 	async def run() -> None:
 		loop = asyncio.get_running_loop()
@@ -152,7 +166,7 @@ def _block(array: zarr.Array, lo: int, hi: int, span: slice) -> np.ndarray:
 			async with gate:
 				buf = await store.get(f"{base}/{key}" if base else key, proto)
 			raw = None if buf is None else buf.as_numpy_array()
-			await loop.run_in_executor(_pool(), place, raw, i, j)
+			await _off_loop(loop, place, raw, i, j)
 
 		await asyncio.gather(*(one(i, j) for i, j in coords))
 
@@ -189,7 +203,7 @@ def _recall(key: Any) -> np.ndarray | None:
 		return chunk
 
 
-def chunk_layout(array: zarr.Array) -> "dict[tuple[int, ...], Any] | None":
+def chunk_layout(array: zarr.Array) -> "Mapping[tuple[int, ...], Any] | None":
 	"""Where each stored chunk of ``array`` is (see direct.chunk_refs), when it is local."""
 	found = direct.chunk_refs(array.store_path.store, array.store_path.path)
 	return None if found is None else found[1]
@@ -209,7 +223,7 @@ def codec_of(document: dict[str, Any]) -> Any:
 	return None
 
 
-def decode_refs(repo: Any, refs: "dict[tuple[int, ...], Any]", coords: "list[tuple[int, int]]", codec: Any,
+def decode_refs(repo: Any, refs: "Mapping[tuple[int, ...], Any]", coords: "list[tuple[int, int]]", codec: Any,
 				dtype: Any, chunks: tuple[int, int], shape: tuple[int, ...], fill: Any) -> "dict[tuple[int, int], np.ndarray]":
 	"""Chunks of a 2-D array read straight from a local repository's files, by their refs
 	(see direct.chunk_refs): each decoded once, concurrently, through the shared cache."""
@@ -255,7 +269,10 @@ def decode_chunks(array: zarr.Array, coords: "list[tuple[int, int]]") -> "dict[t
 		return {(i, j): np.asarray(array[i * cr:(i + 1) * cr, j * ct:(j + 1) * ct]) for i, j in coords}
 	found = direct.chunk_refs(array.store_path.store, array.store_path.path)
 	if found is not None:
-		return decode_refs(found[0], found[1], coords, codec, array.dtype, (cr, ct), array.shape, array.fill_value)
+		try:
+			return decode_refs(found[0], found[1], coords, codec, array.dtype, (cr, ct), array.shape, array.fill_value)
+		except direct.Unsupported:  # a chunk the direct reader can't serve (virtual): through the store
+			pass
 	out: dict[tuple[int, int], np.ndarray] = {}
 
 	def decode(raw: Any, ij: tuple[int, int], key: Any) -> None:
@@ -288,7 +305,7 @@ def decode_chunks(array: zarr.Array, coords: "list[tuple[int, int]]") -> "dict[t
 			key = encode(ij)
 			async with gate:
 				buf = await store.get(f"{base}/{key}" if base else key, proto)
-			await loop.run_in_executor(_pool(), decode, None if buf is None else buf.as_numpy_array(), ij, keys[ij])
+			await _off_loop(loop, decode, None if buf is None else buf.as_numpy_array(), ij, keys[ij])
 
 		await asyncio.gather(*(one(ij) for ij in keys))
 
