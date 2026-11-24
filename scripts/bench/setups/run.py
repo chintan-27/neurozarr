@@ -15,6 +15,9 @@ For each input (by default every item of the sample's manifest.tsv) and each set
 2. fidelity    every recording read back in full and compared with the source as mne
                reads it: largest error relative to the recording's peak, and any
                recording missing or extra
+   exact       neurozarr only (../exact.py): the same, with the source parsed without mne,
+               pynwb or neurozarr's readers -- EDF from its bytes, NWB through h5py,
+               EEGLAB through scipy -- against the stored codes before any scale
 3. read        on up to 3 recordings (the largest, then seeded picks): the whole
                recording, a 1 s window, one channel, and a sequential scan in 10 s
                blocks; each cold (OS page cache evicted for store and source) and warm;
@@ -67,7 +70,7 @@ SETUPS = ["s1_neurozarr", "s2_bids_datalad", "s3_nwb_datalad", "s4_hdf5_datalad"
 TUNED: dict[str, dict[str, Any]] = {k: v for k, v in json.loads((HERE / "tuned.json").read_text()).items() if k[0] != "_"}
 RTOL = 1e-6  # relative to each recording's peak: float32 storage; exact formats score ~0
 SEED = 0
-STEPS = ("fidelity", "read", "search", "select", "version", "crash", "statscost")  # after convert, which always runs
+STEPS = ("fidelity", "exact", "read", "search", "select", "version", "crash", "statscost")  # after convert, which always runs
 CRASH_DELAYS = (0.0, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2)  # seconds after the commit starts
 
 
@@ -180,6 +183,29 @@ def step_fidelity(setup: str, source: str, store: str) -> dict[str, Any]:
 			bad.append(f"{rid}: {err:.1e}")
 	return {"recordings": len(want), "missing": sorted(set(want) - have), "extra": sorted(have - set(want)),
 			"max_rel_err": worst, "over_tolerance": bad, "ok": not bad and have >= want}
+
+
+def step_exact(setup: str, source: str, store: str) -> dict[str, Any]:
+	if not setup.startswith("s1_neurozarr"):
+		from common import Unsupported
+		raise Unsupported("checked for neurozarr's stores only")
+	sys.path.insert(0, str(HERE.parent))
+	import exact
+	from neurozarr import Repo
+	repo, rows = Repo.open(store), []
+	for rid, path, meta in exact.recordings(Path(source)):
+		try:
+			rows.append({"rec": rid, **exact.check(repo.get(rid), path, meta)})
+		except exact.NotChecked as exc:
+			rows.append({"rec": rid, "ok": None, "why": str(exc)})
+		except Exception as exc:  # noqa: BLE001 -- one recording's failure, reported
+			rows.append({"rec": rid, "ok": False, "error": f"{type(exc).__name__}: {exc}"})
+	checked = [r for r in rows if r["ok"] is not None]
+	return {"recordings": len(rows), "checked": len(checked),
+			"identical": sum(r.get("values_differ") == 0 for r in checked),
+			"max_rel_err": max((r.get("max_rel_err", 0.0) for r in checked), default=None),
+			"not_checked": sorted({r["why"] for r in rows if r["ok"] is None}),
+			"failed": [r for r in checked if not r["ok"]][:20], "ok": all(r["ok"] for r in checked) and bool(checked)}
 
 
 def step_read(setup: str, source: str, store: str, rid: str, op: str, cache: str) -> dict[str, Any]:
@@ -386,6 +412,8 @@ def run(setups: list[str], inputs: list[str], sample: Path, work: Path, out: Pat
 				if "fidelity" in steps:
 					fidelity = _safe(step_fidelity, setup, str(source), str(store), timeout=None)
 					emit(**base, step="fidelity", **fidelity)
+				if "exact" in steps and setup.startswith("s1_neurozarr"):
+					emit(**base, step="exact", **_safe(step_exact, setup, str(source), str(store), timeout=None))
 				recs = _safe(_recordings, setup, str(store))
 				if not isinstance(recs, list) or not recs:
 					_discard(store)

@@ -30,7 +30,7 @@ export PATH="$REPO/.venv/bin:$REPO/../neurozarr/.venv/bin:$PATH"  # this venv; t
 OUT=${OUT:-.bench_scratch/rerun_hpg}
 mkdir -p "$OUT"
 
-ALL=fidelity,read,search,select,version,crash,statscost
+ALL=fidelity,exact,read,search,select,version,crash,statscost
 OURS="s1_neurozarr s1_neurozarr@speed s1_neurozarr@size s5_zarr_datalad"
 case "${LIST:?LIST=dandi or LIST=eeg}" in
 dandi)

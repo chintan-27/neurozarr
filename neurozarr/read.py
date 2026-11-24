@@ -89,6 +89,17 @@ def _pool() -> ThreadPoolExecutor:
 	return _POOL
 
 
+def _each(fn: Callable[[Any], Any], items: list[Any]) -> None:
+	"""fn on every item: on the pool when there are several, else right here. A cold read on
+	a pool thread cost 16 ms for one 385 kB chunk that took 1.3 ms on the calling thread
+	(CHB-MIT, local btrfs): a 1 s window, usually one chunk, paid that for nothing."""
+	if len(items) <= 1:
+		for item in items:
+			fn(item)
+	else:
+		list(_pool().map(fn, items))
+
+
 def _direct_codec(array: zarr.Array) -> Any:
 	"""A numcodecs decoder for a 2-D array stored the way the writer stores data --
 	little-endian bytes through one Blosc or Zstd -- or None (zarr reads anything else)."""
@@ -151,7 +162,7 @@ def _block(array: zarr.Array, lo: int, hi: int, span: slice) -> np.ndarray:
 	local = direct.chunk_reader(store, base)
 	if local is not None:  # a local repository: read and decode each chunk in one thread
 		try:
-			list(_pool().map(lambda ij: place(local(ij), *ij), coords))
+			_each(lambda ij: place(local(ij), *ij), coords)
 			return out
 		except direct.Unsupported:  # a chunk the direct reader can't serve (virtual): through the store
 			pass
@@ -251,7 +262,7 @@ def decode_refs(repo: Any, refs: "Mapping[tuple[int, ...], Any]", coords: "list[
 			out[ij] = hit
 		else:
 			todo.append((ij, ref, key))
-	list(_pool().map(lambda job: decode(*job), todo))
+	_each(lambda job: decode(*job), todo)
 	return out
 
 
