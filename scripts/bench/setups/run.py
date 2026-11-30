@@ -90,7 +90,10 @@ def _init_child() -> None:
 
 def _setup(name: str) -> Any:
 	"""A setup's module; ``s1_neurozarr@speed`` names a variant of s1 with its own entry
-	in tuned.json (neurozarr's built-in presets)."""
+	in tuned.json (neurozarr's built-in presets); ``s3:<setup>`` the same setup read over
+	S3 (s3_read.py)."""
+	if name.startswith("s3:"):
+		return importlib.import_module("s3_read").adapter(name[len("s3:"):])
 	return importlib.import_module(name.split("@")[0])
 
 

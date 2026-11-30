@@ -118,3 +118,29 @@ def test_looking_up_one_chunk_ref_finds_what_parsing_them_all_finds(tmp_path):
 			direct._snapshot(store / "sub-1", snapshot).node(DATA))
 		assert [lazy.get(i) for i in probe] == [every.get(i) for i in probe]
 		assert lazy._all is None, "lookups should not have parsed every ref"
+
+
+def test_threads_passing_the_lookup_budget_together_parse_the_refs_once(tmp_path, monkeypatch):
+	"""A read's decode threads pass the lookup budget at once; one parses, the rest wait."""
+	import threading
+	import time
+	store = tmp_path / "store"
+	raw = mne.io.RawArray(np.random.default_rng(1).normal(scale=1e-5, size=(1, 100_000)), mne.create_info(["a"], 100.0, "eeg"), verbose=False)
+	repo = Repo.init(store, codec=CodecConfig(max_chunk_samples=2000))
+	repo.create_subject("sub-1").add_visit("ses-1").add_recording(raw, task="A")
+	repo.commit("first")
+	view = Repo.open(store).subject("sub-1").visit("ses-1").recording(task="A")
+	snapshot = Repo.open(store)._manifest(None).subject_snapshots["sub-1"]
+	DATA = "/" + view.path.split("/", 1)[1] + "/data"
+	fresh = direct._Snapshot(direct._load(store / "sub-1" / "snapshots" / snapshot, direct._SNAPSHOT), snapshot)
+	refs = direct._refs(store / "sub-1", fresh, fresh.node(DATA))
+	refs._budget = 0
+	parses, real = [], direct._ref_of
+	monkeypatch.setattr(direct, "_ref_of", lambda r: (parses.append(1), time.sleep(0.001), real(r))[2])  # slow, so threads overlap
+	start = threading.Barrier(16)
+	threads = [threading.Thread(target=lambda: (start.wait(), refs.get((0, 0)))) for _ in range(16)]
+	for th in threads:
+		th.start()
+	for th in threads:
+		th.join()
+	assert len(parses) == 50

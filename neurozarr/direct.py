@@ -380,6 +380,9 @@ class Refs(Mapping[tuple[int, ...], Chunk]):
 		self._arrays = arrays  # each manifest's ArrayManifest for this array
 		self._found: dict[tuple[int, ...], Chunk | None] = {}
 		self._all: dict[tuple[int, ...], Chunk] | None = None
+		# a read's decode threads pass the budget together: without the lock each parsed every
+		# ref (8 threads: 2.4 s of parsing in one 2.3 s DANDI channel read, Nov 24)
+		self._lock = threading.Lock()
 		# a binary search costs ~log2(n) ref decodes: past n/16 lookups, parsing all is cheaper
 		self._budget = sum(array.vector(1)[1] for array in arrays) // 16
 
@@ -419,7 +422,9 @@ class Refs(Mapping[tuple[int, ...], Chunk]):
 
 	def _every(self) -> dict[tuple[int, ...], Chunk]:
 		if self._all is None:
-			self._all = dict(_ref_of(ref) for array in self._arrays for ref in array.tables(1))
+			with self._lock:
+				if self._all is None:
+					self._all = dict(_ref_of(ref) for array in self._arrays for ref in array.tables(1))
 		return self._all
 
 	def __iter__(self) -> Iterator[tuple[int, ...]]:
