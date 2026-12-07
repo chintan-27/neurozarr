@@ -79,6 +79,7 @@ def _rows(array: zarr.Array, indices: list[int] | None, span: slice) -> np.ndarr
 # the same plain-Zarr files (4-core laptop: decoding ~170 ms of CPU was the floor).
 _FETCH = 32  # chunk requests in flight; over S3 the latencies overlap
 _POOL: ThreadPoolExecutor | None = None
+_REMOTE_POOL: ThreadPoolExecutor | None = None
 _SCRATCH = threading.local()
 
 
@@ -89,15 +90,25 @@ def _pool() -> ThreadPoolExecutor:
 	return _POOL
 
 
-def _each(fn: Callable[[Any], Any], items: list[Any]) -> None:
+def _remote_pool() -> ThreadPoolExecutor:
+	global _REMOTE_POOL
+	if _REMOTE_POOL is None:
+		_REMOTE_POOL = ThreadPoolExecutor(max_workers=_FETCH, thread_name_prefix="neurozarr-fetch")
+	return _REMOTE_POOL
+
+
+def _each(fn: Callable[[Any], Any], items: list[Any], remote: bool = False) -> None:
 	"""fn on every item: on the pool when there are several, else right here. A cold read on
 	a pool thread cost 16 ms for one 385 kB chunk that took 1.3 ms on the calling thread
-	(CHB-MIT, local btrfs): a 1 s window, usually one chunk, paid that for nothing."""
+	(CHB-MIT, local btrfs): a 1 s window, usually one chunk, paid that for nothing.
+	``remote``: each fn waits on the network, so _FETCH of them run at once, not one per core."""
+	# over S3 one thread per core (8) left DANDI's full read at 32 s, against 14 s through
+	# Icechunk (HPG job 54003576)
 	if len(items) <= 1:
 		for item in items:
 			fn(item)
 	else:
-		list(_pool().map(fn, items))
+		list((_remote_pool() if remote else _pool()).map(fn, items))
 
 
 def _direct_codec(array: zarr.Array) -> Any:
@@ -159,10 +170,13 @@ def _block(array: zarr.Array, lo: int, hi: int, span: slice) -> np.ndarray:
 		dst[...] = chunk[ra - r0:rb - r0, ca - c0:cb - c0]
 
 	coords = [(i, j) for i in range(lo // cr, (hi - 1) // cr + 1) for j in range(start // ct, (stop - 1) // ct + 1)]
-	local = direct.chunk_reader(store, base)
-	if local is not None:  # a local repository: read and decode each chunk in one thread
+	found = direct.chunk_refs(store, base)
+	# over S3, several chunks take the async path below, as plain Zarr's reads do: fetching and
+	# decoding on 32 threads lost to it (DANDI one channel 0.81 vs 0.62 s, HPG job 54080034)
+	if found is not None and not (isinstance(found[0], direct.S3Files) and len(coords) > 1):
+		repo, refs = found  # read and decode each chunk in one thread, straight from the repository's files
 		try:
-			_each(lambda ij: place(local(ij), *ij), coords)
+			_each(lambda ij: place(direct.read_ref(repo, refs.get(ij)), *ij), coords)
 			return out
 		except direct.Unsupported:  # a chunk the direct reader can't serve (virtual): through the store
 			pass
@@ -262,7 +276,7 @@ def decode_refs(repo: Any, refs: "Mapping[tuple[int, ...], Any]", coords: "list[
 			out[ij] = hit
 		else:
 			todo.append((ij, ref, key))
-	_each(lambda job: decode(*job), todo)
+	_each(lambda job: decode(*job), todo, remote=isinstance(repo, direct.S3Files))
 	return out
 
 

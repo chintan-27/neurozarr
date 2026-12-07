@@ -44,7 +44,9 @@ def upload(src: Path, url: str) -> dict[str, Any]:
 	fs = s3conf.fs()
 	if fs.exists(url[len("s3://"):]):
 		fs.rm(url[len("s3://"):], recursive=True)
-	_, m = _measured(lambda: fs.put([str(p) for p in files], keys))
+	# one file at a time: fsspec's default runs 128 files x 10 parts on a 10-connection pool, and a
+	# request signed while queued for 15 min is refused (HPG Dec 1: 3 tasks, "request time too large")
+	_, m = _measured(lambda: fs.put([str(p) for p in files], keys, batch_size=1))
 	return {**m, "files": len(files), "bytes": sum(p.stat().st_size for p in files)}
 
 

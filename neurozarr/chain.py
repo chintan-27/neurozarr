@@ -27,6 +27,7 @@ import warnings
 from collections import Counter
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
@@ -1347,7 +1348,7 @@ class Selection:
 		from . import direct
 		# locally the work is Python parsing a snapshot and attrs: threads only fought over the
 		# GIL (16 threads 421 ms, one 378 ms, 700 recordings); remotely they overlap the waits
-		if len(rows) < 2 or direct.local_repo(self._repo.target, "_dataset") is not None:
+		if len(rows) < 2 or isinstance(direct.repo_files(self._repo.target, "_dataset", self._repo._storage_options), Path):
 			return [load(r) for r in rows]
 		with ThreadPoolExecutor(max_workers=min(16, len(rows))) as pool:
 			return list(pool.map(load, rows))

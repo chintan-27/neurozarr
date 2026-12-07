@@ -144,3 +144,53 @@ def test_threads_passing_the_lookup_budget_together_parse_the_refs_once(tmp_path
 	for th in threads:
 		th.join()
 	assert len(parses) == 50
+
+
+def test_a_store_on_s3_reads_the_same_without_icechunk(tmp_path, monkeypatch):
+	"""The S3 path of the direct reader (direct.S3Files, through obstore) returns what
+	Icechunk returns, at every version: the store's files are served from obstore's
+	in-memory store, as from a bucket."""
+	from obstore.store import MemoryStore
+	import obstore
+	store = tmp_path / "store"
+	repo = Repo.init(store, codec=CodecConfig(max_chunk_samples=500))
+	raw = mne.io.RawArray(np.random.default_rng(5).normal(scale=1e-5, size=(3, 1800)),
+						  mne.create_info(["a", "b", "c"], 100.0, "eeg"), verbose=False)
+	repo.create_subject("sub-1").add_visit("ses-1").add_recording(raw, task="rest", datatype="eeg")
+	repo.commit("first")
+	first = Repo.open(store).resolve()
+	repo = Repo.open(store, mode="a")
+	repo.subject("sub-1").visit("ses-1").recording(task="rest").set_attrs({"note": "checked"})
+	repo.commit("second")
+
+	bucket = MemoryStore()
+	for path in store.rglob("*"):
+		if path.is_file():
+			obstore.put(bucket, str(path.relative_to(store)), path.read_bytes())
+	gets = []
+	read = direct.S3Files.read
+	monkeypatch.setattr(direct.S3Files, "read", lambda self, *a: gets.append(self.key) or read(self, *a))
+	get_range_async = obstore.get_range_async  # several chunks of a read: fetched async
+
+	async def counted(store, key, **kw):
+		gets.append(key)
+		return await get_range_async(store, key, **kw)
+	monkeypatch.setattr(obstore, "get_range_async", counted)
+	monkeypatch.setattr(direct, "repo_files", lambda target, repo_id, options=None: direct.S3Files(bucket, repo_id))
+	direct._FILES.clear()
+
+	s3_repo = Repo.open(store)
+	for version in (None, first):
+		assert _everything(s3_repo, version) == _everything(_icechunk(store), version)
+	assert any(key.startswith("sub-1/chunks/") for key in gets), "chunks should be read through S3Files"
+	assert s3_repo.get("sub-1/ses-1/eeg/task-rest").meta.get("note") == "checked"
+	array = s3_repo.get("sub-1/ses-1/eeg/task-rest").array  # zarr's own reads: SnapshotStore.get, async
+	assert type(array.store_path.store).__name__ == "SnapshotStore"
+	np.testing.assert_array_equal(array[:], _icechunk(store).get("sub-1/ses-1/eeg/task-rest").array[:])
+
+
+def test_s3_options_the_direct_reader_cannot_pass_on_leave_reads_to_icechunk():
+	assert isinstance(direct.repo_files("s3://b/store", "sub-1", {"region": "us-east-1"}), direct.S3Files)
+	assert direct.repo_files("s3://b/store", "sub-1", {"requester_pays": True}) is None
+	assert direct.repo_files("gs://b/store", "sub-1") is None
+	assert direct.repo_files("s3://b/store", "sub-1", {"anonymous": True}).key == "store/sub-1"

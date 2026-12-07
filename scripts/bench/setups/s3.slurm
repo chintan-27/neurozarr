@@ -30,11 +30,12 @@ TUNING=${TUNING:-$REPO/.bench_scratch/sampler/tuning}
 GW=/blue/neurology-dept/chintan.acharya/neurozarr-benchmark/neurozarr/.bench_scratch/bin/versitygw
 cd "$REPO"
 PY=$REPO/.venv/bin/python
+export PATH="$REPO/.venv/bin:$REPO/../neurozarr/.venv/bin:$PATH"  # this venv; the older one only for git-annex
 OUT=.bench_scratch/s3_hpg
 mkdir -p "$OUT"
 
-OWN="s1_neurozarr s6_tiledb s7_virtual"
-CHOICE="s5_zarr_datalad s3_nwb_datalad s4_hdf5_datalad s2_bids_datalad"
+OWN=${OWN-"s1_neurozarr s6_tiledb s7_virtual"}  # either may be overridden, e.g. OWN= to rerun the choice setups only
+CHOICE=${CHOICE-"s5_zarr_datalad s3_nwb_datalad s4_hdf5_datalad s2_bids_datalad"}
 TASKS=()
 case "${PHASE:?PHASE=clients or PHASE=full}" in
 clients)
@@ -57,12 +58,16 @@ PORT=$((20000 + SLURM_JOB_ID % 10000))
 TAG="${PHASE}_${DATASET}_${SETUPS//,/+}_${CLIENT}_${SLURM_ARRAY_JOB_ID}"
 TAG=${TAG:0:150}
 echo "=== $(date -Is) $PHASE $DATASET setups=$SETUPS client=$CLIENT server=$SERVER bench=$CLIENT_NODE cpu=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2)"
+echo "git-annex: $(git-annex version 2>/dev/null | head -1 || echo MISSING)"
 echo "code: $(cat "$REPO/.deployed_commit" 2>/dev/null || echo unknown)"
 
 # throwaway keys for this job only, never printed
 export AWS_ACCESS_KEY_ID=nz$(head -c 6 /dev/urandom | od -An -tx1 | tr -d ' \n')
 export AWS_SECRET_ACCESS_KEY=$(head -c 24 /dev/urandom | base64 | tr -dc A-Za-z0-9)
 export NZ_S3_ENDPOINT="http://$SERVER:$PORT"
+# off AWS, the AWS SDK inside TileDB likely asks the EC2 metadata service first and waits for it
+# to time out (Nov 30: every cold TileDB operation 6.2 s, even a search; warm 9 ms)
+export AWS_EC2_METADATA_DISABLED=true
 srun --nodes=1 --ntasks=1 -w "$SERVER" --export=ALL bash -c \
 	'mkdir -p "$TMPDIR/s3data" && ROOT_ACCESS_KEY=$AWS_ACCESS_KEY_ID ROOT_SECRET_KEY=$AWS_SECRET_ACCESS_KEY \
 	 exec '"$GW"' --port ":'"$PORT"'" posix "$TMPDIR/s3data"' > "$OUT/gateway-$SLURM_JOB_ID.log" 2>&1 &

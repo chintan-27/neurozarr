@@ -41,9 +41,11 @@ neurozarr = "neurozarr.cli:main"
 
 [project.optional-dependencies]
 dev = ["pytest", "pytest-timeout", "tqdm", "mypy", "pandas-stubs", "build", "nibabel",
-	   "neo", "pydicom", "tifffile", "imagecodecs", "defusedxml", "antio", "pymef", "curryreader", "pymatreader", "mffpy", "hdf5plugin"]
+	   "neo", "pydicom", "tifffile", "imagecodecs", "defusedxml", "antio", "pymef", "curryreader", "pymatreader", "mffpy", "hdf5plugin", "obstore"]
 docs = ["sphinx", "myst-parser", "furo"]
 imaging = ["nibabel"]
+# S3 reads straight from the repository files (direct.py): fewer round trips than through Icechunk
+s3 = ["obstore"]
 # every reader past mne, each imported only when its format turns up
 formats = ["nibabel", "neo", "pydicom", "tifffile", "imagecodecs", "defusedxml", "antio", "pymef", "curryreader", "pymatreader", "mffpy", "hdf5plugin"]
 

@@ -264,6 +264,10 @@ def _virtual_container(source_url: str) -> tuple[str, Any]:
 	store = icechunk.s3_store(region=opts["region"], endpoint_url=opts["endpoint_url"], allow_http=True,
 							  s3_compatible=True, force_path_style=True)
 	config = icechunk.RepositoryConfig.default()
+	# a full CHB-MIT read is ~3,600 one-second EDF records, one request each; against one S3
+	# server some connects outlast Icechunk's 3 s default, and a virtual fetch is not retried
+	# (HPG, Nov 30: 39 of 72 reads failed). A user of a busy server raises it the same way.
+	config.storage = icechunk.StorageSettings(timeouts=icechunk.StorageTimeoutSettings(connect_timeout_ms=30_000))
 	url = source_url.rstrip("/") + "/"
 	config.set_virtual_chunk_container(icechunk.VirtualChunkContainer(url, store))
 	return url, config
@@ -326,6 +330,9 @@ def bids_index(source: Path) -> dict[str, list[str]]:
 				main = main.with_suffix(".set")
 			files = {main} | {Path(f).resolve() for f in companions(main)}
 			out[rec_id(item)] = sorted(str(f.relative_to(source)) for f in files)
+	if (source / "dataset_description.json").exists():  # a BIDS folder is read as one (common.reader_for)
+		for files in out.values():
+			files.append("dataset_description.json")
 	return out
 
 
@@ -345,7 +352,13 @@ def bids_read(store: Any, rec_id: str, start: int | None = None, stop: int | Non
 			(tmp / rel).parent.mkdir(parents=True, exist_ok=True)
 		s3conf.download([s3conf.join(source, rel) for rel in files], [str(tmp / rel) for rel in files])
 		main = tmp / files[0] if len(files) == 1 else next(tmp / f for f in files if signal_kind(tmp / f))
-		_raws[url, rec_id] = open_raw(main, signal_kind(main))
+		kind = signal_kind(main)
+		if kind is not None and kind.startswith("mne") or kind in ("bti", "nirx"):
+			_raws[url, rec_id] = open_raw(main, kind)
+		else:  # NWB and the like: as s2's _scan, through neurozarr's reader, over the downloaded files
+			from common import rec_id as id_of, source_items
+			from neurozarr.items import Recording
+			_raws[url, rec_id] = next(i.raw for i in source_items(tmp) if isinstance(i, Recording) and id_of(i) == rec_id)
 	return _raws[url, rec_id].get_data(picks=channels, start=start or 0, stop=stop)
 
 

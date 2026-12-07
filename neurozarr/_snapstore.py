@@ -23,7 +23,7 @@ from . import direct
 class SnapshotStore(Store):
 	"""Read-only: ``repo`` at ``snapshot_id``; ``fallback`` opens Icechunk's store."""
 
-	def __init__(self, repo: Path, snapshot_id: str, fallback: Callable[[], Any]):
+	def __init__(self, repo: "direct.Files", snapshot_id: str, fallback: Callable[[], Any]):
 		super().__init__(read_only=True)
 		self.repo, self.snapshot_id = repo, snapshot_id
 		self._fallback_open = fallback
@@ -67,7 +67,8 @@ class SnapshotStore(Store):
 			self._arrays[path] = found
 		return self._arrays[path]
 
-	def _bytes(self, key: str) -> bytes | None:
+	def _ref(self, key: str) -> "direct.Chunk | None":
+		"""Where ``key``'s bytes are (a zarr.json is its bytes), or None: no such key."""
 		if key == "zarr.json" or key.endswith("/zarr.json"):
 			document = direct.node_json(self.repo, self.snapshot_id, "/" + key[:-len("zarr.json")].rstrip("/"))
 			return None if document is None else json.dumps(document).encode()
@@ -84,12 +85,12 @@ class SnapshotStore(Store):
 				rest = rest[1:].lstrip(sep)
 			index = tuple(int(i) for i in rest.split(sep)) if rest else (0,)
 			refs = direct.array_refs(self.repo, self.snapshot_id, "/" + "/".join(parts[:cut]))
-			return None if refs is None else direct.read_ref(self.repo, refs.get(index))
+			return None if refs is None else refs.get(index)
 		return None
 
 	async def get(self, key: str, prototype: BufferPrototype, byte_range: ByteRequest | None = None) -> Buffer | None:
 		try:
-			data = self._bytes(key)
+			data = await direct.read_ref_async(self.repo, self._ref(key))
 		except direct.Unsupported:
 			return await self._icechunk().get(key, prototype, byte_range)
 		if data is None:
@@ -108,7 +109,7 @@ class SnapshotStore(Store):
 
 	async def exists(self, key: str) -> bool:
 		try:
-			return self._bytes(key) is not None
+			return self._ref(key) is not None
 		except direct.Unsupported:
 			return bool(await self._icechunk().exists(key))
 

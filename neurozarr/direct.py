@@ -1,4 +1,5 @@
-"""A local Icechunk repository read straight from its files, without Icechunk.
+"""An Icechunk repository read straight from its files, without Icechunk: on local disk,
+or on S3 when obstore is installed (``pip install neurozarr[s3]``).
 
 Icechunk stays the only writer (commits, branches, conflicts, crash safety). Reading
 needs only the files it publishes, all documented in its format spec (version 2:
@@ -18,9 +19,15 @@ Opening a 2,500-subject dataset's root through zarr and Icechunk took 29 ms; fro
 snapshot file, ~5 ms. Snapshots and manifests are immutable for their id, so each is
 read once per process.
 
+Over S3 the gain is round trips: a cold read of one window through Icechunk asked for 12
+objects one after another (each repository's config, branch ref, repo info twice,
+snapshot, then manifest and chunk) where reading the files needs 5 -- the dataset's repo
+info and snapshot, which pins the subject's snapshot, then its manifest and the chunk.
+
 Anything this reader does not know -- another spec version, virtual chunks, a node or
-codec it does not expect, object storage -- raises :class:`Unsupported`, and the caller
-reads through Icechunk instead: slower, never wrong.
+codec it does not expect, storage other than a local disk or S3, an S3 option it can't
+map -- raises :class:`Unsupported` or is never tried, and the caller reads through
+Icechunk instead: slower, never wrong.
 """
 
 import json
@@ -28,7 +35,7 @@ import os
 import struct
 import threading
 from collections.abc import Callable, Iterator, Mapping
-def _decompress(data: bytes) -> bytes:
+def _decompress(data: bytes | memoryview) -> bytes:
 	"""zstd: the standard library's from Python 3.14, else numcodecs' (zarr depends on it)."""
 	try:
 		from compression import zstd
@@ -57,28 +64,99 @@ class Unsupported(Exception):
 	"""This reader can't answer: read through Icechunk instead."""
 
 
-def local_repo(target: Any, repo_id: str) -> Path | None:
-	"""The directory of repository ``repo_id`` of a store, if the store is on this machine."""
+class S3Files:
+	"""A repository's files on S3, joined with ``/`` like a Path; read with obstore."""
+
+	def __init__(self, store: Any, key: str):
+		self.store, self.key = store, key
+
+	def __truediv__(self, part: str) -> "S3Files":
+		return S3Files(self.store, f"{self.key}/{part}")
+
+	def __eq__(self, other: object) -> bool:
+		return isinstance(other, S3Files) and (other.store, other.key) == (self.store, self.key)
+
+	def __hash__(self) -> int:
+		return hash((id(self.store), self.key))
+
+	def __str__(self) -> str:
+		return f"s3://{self.store.config.get('bucket', '')}/{self.key}"
+
+	def is_file(self) -> bool:
+		import obstore
+		try:
+			obstore.head(self.store, self.key)
+		except FileNotFoundError:
+			return False
+		return True
+
+	def read(self, offset: int = 0, length: int = 0) -> bytes | memoryview:
+		"""The object's bytes from ``offset``: ``length`` of them, or to its end (0)."""
+		import obstore
+		if length:  # obstore's buffer, not a copy: copying 4 MB chunks cost a scan ~8% (local versitygw)
+			return memoryview(obstore.get_range(self.store, self.key, start=offset, length=length))
+		got = obstore.get(self.store, self.key, options={"range": {"offset": offset}} if offset else None)
+		return bytes(got.bytes())
+
+
+Files = Path | S3Files  # where one repository's files are
+
+# Icechunk's S3 options (icechunk.s3_storage) as obstore's; any other option -> Icechunk reads
+_S3_OPTIONS = {"region": "region", "endpoint_url": "endpoint", "access_key_id": "access_key_id",
+			   "secret_access_key": "secret_access_key", "session_token": "session_token"}
+_S3_STORES: dict[tuple[Any, ...], Any] = {}  # one client per bucket and options: connections reused
+
+
+def _s3_store(bucket: str, options: dict[str, Any]) -> Any:
+	key = (bucket, *sorted(options.items()))
+	if key not in _S3_STORES:
+		from obstore.store import S3Store
+		config = {_S3_OPTIONS[k]: v for k, v in options.items() if k in _S3_OPTIONS and v is not None}
+		if options.get("anonymous"):
+			config["skip_signature"] = True
+		if options.get("force_path_style"):
+			config["virtual_hosted_style_request"] = False
+		_S3_STORES[key] = S3Store(bucket, config=config,  # type: ignore[arg-type]  # built from the mapped keys
+								  client_options={"allow_http": bool(options.get("allow_http"))})
+	return _S3_STORES[key]
+
+
+def repo_files(target: Any, repo_id: str, options: dict[str, Any] | None = None) -> Files | None:
+	"""Where repository ``repo_id`` of a store keeps its files, if this reader can read them:
+	a local directory, or an S3 prefix when obstore is installed and ``options`` (the
+	store's Icechunk S3 options) are all ones it can pass on."""
 	if not isinstance(target, (str, os.PathLike)):
 		return None
 	text = str(target)
-	scheme = urlparse(text).scheme
-	if scheme not in ("", "file"):
+	parsed = urlparse(text)
+	if parsed.scheme in ("", "file"):
+		return Path(text[len("file://"):] if parsed.scheme == "file" else text) / repo_id
+	# ponytail: S3 only; gs://, az:// and r2:// read through Icechunk until obstore's stores for them are wired up
+	if parsed.scheme not in ("s3", "s3a") or not parsed.netloc:
 		return None
-	return Path(text[len("file://"):] if scheme == "file" else text) / repo_id
+	options = dict(options or {})
+	options.pop("from_env", None)  # obstore reads the environment's credentials by default too
+	if set(options) - set(_S3_OPTIONS) - {"anonymous", "force_path_style", "allow_http"}:
+		return None
+	try:
+		import obstore  # noqa: F401
+	except ImportError:
+		return None
+	prefix = "/".join(p for p in (parsed.path.strip("/"), repo_id) if p)
+	return S3Files(_s3_store(parsed.netloc, options), prefix)
 
 
-def register(store: Any, target: Any, sub_id: str) -> None:
-	"""Note that ``store`` (a read-only session's store) belongs to a repository on this
-	machine's disk, if ``target`` is a local path."""
-	repo = local_repo(target, sub_id)
+def register(store: Any, target: Any, sub_id: str, options: dict[str, Any] | None = None) -> None:
+	"""Note that ``store`` (a read-only session's store) belongs to a repository whose
+	files this reader can read (see :func:`repo_files`)."""
+	repo = repo_files(target, sub_id, options)
 	if repo is not None:
 		setattr(store, _ATTR, repo)
 
 
 # ---- what callers use ----------------------------------------------------------------
 
-def branch_tip(repo: Path, branch: str) -> str:
+def branch_tip(repo: Files, branch: str) -> str:
 	"""The snapshot id a branch points to (read fresh: the repo file changes on commit)."""
 	try:
 		info = _root(_load(repo / "repo", _REPO))
@@ -93,7 +171,7 @@ def branch_tip(repo: Path, branch: str) -> str:
 		raise Unsupported(f"{repo}: {exc}") from exc
 
 
-def node_json(repo: Path, snapshot_id: str, path: str) -> dict[str, Any] | None:
+def node_json(repo: Files, snapshot_id: str, path: str) -> dict[str, Any] | None:
 	"""The zarr.json document of node ``path`` (None: no such node in this version)."""
 	try:
 		node = _snapshot(repo, snapshot_id).node(path)
@@ -102,7 +180,7 @@ def node_json(repo: Path, snapshot_id: str, path: str) -> dict[str, Any] | None:
 		raise Unsupported(f"{repo}/{path}: {exc}") from exc
 
 
-def paths(repo: Path, snapshot_id: str) -> list[str]:
+def paths(repo: Files, snapshot_id: str) -> list[str]:
 	"""Every node's path in one version ("/" is the root)."""
 	try:
 		return _snapshot(repo, snapshot_id).paths()
@@ -110,13 +188,13 @@ def paths(repo: Path, snapshot_id: str) -> list[str]:
 		raise Unsupported(f"{repo}: {exc}") from exc
 
 
-def node_attrs(repo: Path, snapshot_id: str, path: str) -> dict[str, Any] | None:
+def node_attrs(repo: Files, snapshot_id: str, path: str) -> dict[str, Any] | None:
 	"""The zarr attributes of node ``path`` (None: no such node in this version)."""
 	document = node_json(repo, snapshot_id, path)
 	return None if document is None else dict(document.get("attributes", {}))
 
 
-def blob(repo: Path, snapshot_id: str, path: str) -> bytes | None:
+def blob(repo: Files, snapshot_id: str, path: str) -> bytes | None:
 	"""The bytes of a 1-D uint8 array of one chunk, compressed with zstd -- how the index
 	stores its tables (None: no such node in this version)."""
 	try:
@@ -142,7 +220,7 @@ def blob(repo: Path, snapshot_id: str, path: str) -> bytes | None:
 		raise Unsupported(f"{repo}/{path}: {exc}") from exc
 
 
-def chunk_refs(store: Any, path: str) -> "tuple[Path, Refs] | None":
+def chunk_refs(store: Any, path: str) -> "tuple[Files, Refs] | None":
 	"""Where each chunk of an array is: (repository, chunk index -> (file, offset, length)
 	or the bytes of an inline chunk), or None when its chunks can't be found here."""
 	snapshot_id = getattr(store, "snapshot_id", None)  # a SnapshotStore
@@ -165,7 +243,7 @@ def chunk_refs(store: Any, path: str) -> "tuple[Path, Refs] | None":
 		return None
 
 
-def array_refs(repo: Path, snapshot_id: str, path: str) -> "Refs | None":
+def array_refs(repo: Files, snapshot_id: str, path: str) -> "Refs | None":
 	"""Where each chunk of the array at ``path`` is, in one version (None: no such node)."""
 	try:
 		snap = _snapshot(repo, snapshot_id)
@@ -175,12 +253,25 @@ def array_refs(repo: Path, snapshot_id: str, path: str) -> "Refs | None":
 		raise Unsupported(f"{repo}/{path}: {exc}") from exc
 
 
-def read_ref(repo: Path, ref: "Chunk | None") -> bytes | None:
+def read_ref(repo: Files, ref: "Chunk | None") -> bytes | memoryview | None:
 	"""A chunk's stored bytes, from its ref (None: never written)."""
 	return _read(repo, ref)
 
 
-def chunk_reader(store: Any, path: str) -> "Callable[[tuple[int, ...]], bytes | None] | None":
+async def read_ref_async(repo: Files, ref: "Chunk | None") -> bytes | memoryview | None:
+	"""read_ref without blocking an event loop: chunks on S3 are fetched concurrently."""
+	# a blocking read in SnapshotStore.get fetched a read's chunks one at a time (HPG job 54003576)
+	if isinstance(repo, S3Files) and isinstance(ref, tuple) and ref[2]:
+		import obstore
+		name, offset, length = ref
+		data = memoryview(await obstore.get_range_async(repo.store, f"{repo.key}/chunks/{name}", start=offset, length=length))
+		if len(data) != length:
+			raise OSError(f"chunk {name}: short read ({len(data)} of {length} bytes)")
+		return data
+	return _read(repo, ref)
+
+
+def chunk_reader(store: Any, path: str) -> "Callable[[tuple[int, ...]], bytes | memoryview | None] | None":
 	"""A function from chunk index to the chunk's stored bytes (None: never written), or
 	None when this array's chunks can't be found here."""
 	found = chunk_refs(store, path)
@@ -205,9 +296,12 @@ def _need(value: bytes | None) -> bytes:
 	return value
 
 
-def _load(path: Path, kind: int) -> bytes:
-	with open(path, "rb") as f:
-		data = f.read()
+def _load(path: Files, kind: int) -> bytes:
+	if isinstance(path, S3Files):
+		data = bytes(path.read())  # the whole object: already bytes, not copied
+	else:
+		with open(path, "rb") as f:
+			data = f.read()
 	if data[:12] != _MAGIC:
 		raise ValueError(f"{path}: not an Icechunk file")
 	spec, file_type, compression = data[36], data[37], data[38]
@@ -216,10 +310,15 @@ def _load(path: Path, kind: int) -> bytes:
 	return _decompress(data[_HEADER:]) if compression == 1 else data[_HEADER:]
 
 
-def _read(repo: Path, ref: Chunk | None) -> bytes | None:
+def _read(repo: Files, ref: Chunk | None) -> bytes | memoryview | None:
 	if ref is None or isinstance(ref, bytes):
 		return ref
 	name, offset, length = ref
+	if isinstance(repo, S3Files):
+		data = (repo / "chunks" / name).read(offset, length)
+		if length and len(data) != length:
+			raise OSError(f"chunk {name}: short read ({len(data)} of {length} bytes)")
+		return data
 	fd = os.open(repo / "chunks" / name, os.O_RDONLY)
 	try:
 		if length == 0:
@@ -331,31 +430,39 @@ class _Snapshot:
 		return cast("_Table | None", found)
 
 
-# Parsed files, by (repository, id): immutable, so never invalidated. One lock, so threads
-# asking for the same file at once load it once -- an lru_cache let 16 prefetch threads
-# each decompress the same manifest (100 times over for one query).
-# ponytail: one global lock and no eviction; per-key locks and an LRU if many stores are open
+# Parsed files, by (repository, id): immutable, so never invalidated. A lock per file, so
+# threads asking for the same file at once load it once -- an lru_cache let 16 prefetch
+# threads each decompress the same manifest (100 times over for one query) -- while
+# different files load at once: over S3 one global lock queued each request behind the last.
+# ponytail: no eviction; an LRU if many stores are open in one process
 _LOCK = threading.Lock()
-_FILES: dict[tuple[Path, str], Any] = {}
+_FILES: dict[tuple[Files, str], Any] = {}
+_LOADING: dict[tuple[Files, str], threading.Lock] = {}
 
 
-def _snapshot(repo: Path, snapshot_id: str) -> _Snapshot:
-	key = (repo, snapshot_id)
+def _cached(key: tuple[Files, str], make: Callable[[], Any]) -> Any:
 	with _LOCK:
+		if key in _FILES:
+			return _FILES[key]
+		lock = _LOADING.setdefault(key, threading.Lock())
+	with lock:
 		if key not in _FILES:
-			_FILES[key] = _Snapshot(_load(repo / "snapshots" / snapshot_id, _SNAPSHOT), snapshot_id)
-		return cast(_Snapshot, _FILES[key])
+			_FILES[key] = make()
+		return _FILES[key]
 
 
-def _manifest(repo: Path, manifest_id: str) -> _Table:
-	key = (repo, manifest_id)
-	with _LOCK:
-		if key not in _FILES:
-			man = _root(_load(repo / "manifests" / manifest_id, _MANIFEST))
-			if _b32(_need(man.struct_bytes(0, 12))) != manifest_id:
-				raise ValueError(f"manifest {manifest_id}: its id field does not match its name")
-			_FILES[key] = man
-		return cast(_Table, _FILES[key])
+def _snapshot(repo: Files, snapshot_id: str) -> _Snapshot:
+	return cast(_Snapshot, _cached((repo, snapshot_id),
+								   lambda: _Snapshot(_load(repo / "snapshots" / snapshot_id, _SNAPSHOT), snapshot_id)))
+
+
+def _manifest(repo: Files, manifest_id: str) -> _Table:
+	def make() -> _Table:
+		man = _root(_load(repo / "manifests" / manifest_id, _MANIFEST))
+		if _b32(_need(man.struct_bytes(0, 12))) != manifest_id:
+			raise ValueError(f"manifest {manifest_id}: its id field does not match its name")
+		return man
+	return cast(_Table, _cached((repo, manifest_id), make))
 
 
 def _ref_of(ref: _Table) -> "tuple[tuple[int, ...], Chunk]":
@@ -434,7 +541,7 @@ class Refs(Mapping[tuple[int, ...], Chunk]):
 		return len(self._every())
 
 
-def _refs(repo: Path, snap: _Snapshot, node: _Table) -> Refs:
+def _refs(repo: Files, snap: _Snapshot, node: _Table) -> Refs:
 	"""Every chunk ref of an array node, from the manifests its snapshot entry names."""
 	if node.scalar(3, "<B") != _ARRAY:  # NodeSnapshot.node_data_type
 		raise Unsupported("not an array")

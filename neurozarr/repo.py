@@ -271,10 +271,10 @@ class Repo:
 			set_verbosity(logging.INFO)
 		self = cls.__new__(cls)
 		self._init(target, codec, mode, storage_options)
-		# a local store: its branch tip read from the repository's files, Icechunk not opened
-		if self._direct_dataset(None) is None and not self._repo_exists("_dataset"):
-			raise FileNotFoundError(f"no neurozarr store exists at {self.target}")
+		# its branch tip read from the repository's files (local or S3), Icechunk not opened
 		manifest = self._manifest()
+		if manifest is None and self._direct_dataset(None) is None and not self._repo_exists("_dataset"):
+			raise FileNotFoundError(f"no neurozarr store exists at {self.target}")
 		if manifest is None and mode == "a":
 			raise SchemaVersionError("legacy store is read-only until `neurozarr migrate` is run")
 		self._attach_local_state(branch)
@@ -472,10 +472,10 @@ class Repo:
 		# for v2 metadata too -- extra store requests on every open (1.7 vs 0.7 ms each)
 		return zarr.open_group(store=session.store, mode="r", zarr_format=3)
 
-	def _direct_dataset(self, version: str | None, fresh: bool = False) -> "tuple[Path, str] | None":
+	def _direct_dataset(self, version: str | None, fresh: bool = False) -> "tuple[direct.Files, str] | None":
 		"""The local ``_dataset`` repository and the snapshot ``version`` names, for reading
 		its files directly (direct.py) -- or None: not local, or not readable that way."""
-		repo_dir = direct.local_repo(self.target, DATASET_REPO)
+		repo_dir = direct.repo_files(self.target, DATASET_REPO, self._storage_options)
 		if repo_dir is None:
 			return None
 		if fresh or version not in self._snapshot_cache:
@@ -512,9 +512,21 @@ class Repo:
 		return self._root_cache[key]
 
 	def _fetch_manifest(self, version: str | None = None) -> StoreManifest | None:
-		if self._direct_dataset(version, fresh=True) is None and not self._repo_exists("_dataset"):
+		# the branch tip read once (over S3, each read of it is a round trip) and kept for
+		# the reads that follow
+		found = self._direct_dataset(version, fresh=True)
+		if found is None and not self._repo_exists("_dataset"):
 			return None
-		attrs = self._dataset_attrs(version, fresh=True)
+		attrs = None
+		if found is not None:
+			self._snapshot_cache[version] = found[1]
+			try:
+				attrs = direct.node_attrs(*found, "/")
+			except direct.Unsupported as exc:
+				logger.debug("reading the dataset root through Icechunk: %s", exc)
+				found = None
+		if found is None:
+			attrs = self._dataset_attrs(version, fresh=True)
 		value = None if attrs is None else attrs.get(MANIFEST_ATTR)
 		if value is None:
 			return None
@@ -894,7 +906,7 @@ class Repo:
 	def _root_at(self, sub_id: str, snapshot: str) -> zarr.Group:
 		session = self._icechunk_repo(sub_id).readonly_session(snapshot_id=snapshot)
 		store = session.store  # a new object on each access: tag the one zarr gets
-		direct.register(store, self.target, sub_id)
+		direct.register(store, self.target, sub_id, self._storage_options)
 		return zarr.open_group(store=store, mode="r", zarr_format=3)
 
 	def _blob(self, name: str, version: str | None = None, fresh: bool = False) -> bytes | None:
@@ -1346,14 +1358,14 @@ class Repo:
 		manifest = self._manifest(version)
 		if manifest is not None and sub_id not in manifest.subject_snapshots:
 			raise KeyError(f"dataset version has no subject {sub_id!r}")
-		repo_dir = direct.local_repo(self.target, sub_id)
+		repo_dir = direct.repo_files(self.target, sub_id, self._storage_options)
 		if manifest is not None and repo_dir is not None and not self._icechunk_reads:
 			from ._snapstore import SnapshotStore
 			snapshot = manifest.subject_snapshots[sub_id]
 
 			def through_icechunk() -> Any:
 				store = self._icechunk_repo(sub_id).readonly_session(snapshot_id=snapshot).store
-				direct.register(store, self.target, sub_id)
+				direct.register(store, self.target, sub_id, self._storage_options)
 				return store
 			try:  # local: read the version's files directly (~2 ms cold vs ~45 ms through Icechunk)
 				return zarr.open_group(store=SnapshotStore(repo_dir, snapshot, through_icechunk), mode="r", zarr_format=3)
@@ -1367,7 +1379,7 @@ class Repo:
 				else repo.readonly_session(snapshot_id=version) if version \
 				else repo.readonly_session("main")
 		store = session.store  # a new object on each access: tag the one zarr gets
-		direct.register(store, self.target, sub_id)
+		direct.register(store, self.target, sub_id, self._storage_options)
 		return zarr.open_group(store=store, mode="r", zarr_format=3)
 
 	def subjects(self, version: str | None = None) -> list[str]:
@@ -1624,7 +1636,7 @@ class Repo:
 		from .read import inline_window_stats
 		sub_id, _, rel = path.partition("/")
 		manifest = self._manifest(version)
-		repo_dir = direct.local_repo(self.target, sub_id)
+		repo_dir = direct.repo_files(self.target, sub_id, self._storage_options)
 		if manifest is not None and repo_dir is not None and sub_id in manifest.subject_snapshots:
 			try:
 				attrs = direct.node_attrs(repo_dir, manifest.subject_snapshots[sub_id], "/" + rel)
@@ -1642,7 +1654,7 @@ class Repo:
 		through zarr instead cost ~10 ms a recording, 90% of a plan over small ones."""
 		sub_id, _, rel = path.partition("/")
 		manifest = self._manifest(version)
-		repo_dir = direct.local_repo(self.target, sub_id)
+		repo_dir = direct.repo_files(self.target, sub_id, self._storage_options)
 		if manifest is None or repo_dir is None or sub_id not in manifest.subject_snapshots:
 			return None
 		snapshot = manifest.subject_snapshots[sub_id]
@@ -1660,7 +1672,7 @@ class Repo:
 		"""Where each chunk of a recording's data is (local stores only; else None)."""
 		sub_id, _, rel = path.partition("/")
 		manifest = self._manifest(version)
-		repo_dir = direct.local_repo(self.target, sub_id)
+		repo_dir = direct.repo_files(self.target, sub_id, self._storage_options)
 		if manifest is None or repo_dir is None or sub_id not in manifest.subject_snapshots:
 			return None
 		try:
