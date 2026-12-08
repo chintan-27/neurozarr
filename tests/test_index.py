@@ -468,3 +468,13 @@ def test_explain_says_how_a_query_was_answered_and_what_it_would_read(tmp_path):
 	none = reader.find(task="nothing").explain()
 	assert (none.kept, none.rows_checked, none.matches, none.chunks) == (0, 0, 0, 0)
 	assert "19 ruled out" in str(one) and "query" in str(none)
+
+
+def test_select_style_names_are_refused_with_a_hint():
+	# they parsed, named no column, and silently matched nothing
+	from neurozarr.errors import ValidationError
+	with pytest.raises(ValidationError, match="'participant.age'"):
+		parse("subject.age < 12")
+	with pytest.raises(ValidationError, match="'task'"):
+		parse("recording.task == 'rest'")
+	parse("participant.age < 12 and col('recording.task') == 'rest'")  # explicit names still work

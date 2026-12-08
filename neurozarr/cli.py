@@ -165,8 +165,7 @@ def cmd_add(args: argparse.Namespace) -> int:
 			print(f"codec plan ({plan.optimize}, probe level {plan.probe_level}): "
 				  + (", ".join(f"{k} -> {v}" for k, v in plan.groups.items()) or "zarr default"))
 		return 0
-	unit = "subject" if args.workers and args.workers > 1 else "item"
-	repo.add(reader, progress=_progress(not args.quiet, unit), existing=args.existing, workers=args.workers or 1)
+	repo.add(reader, progress=_progress(not args.quiet, "item" if (args.workers or 1) == 1 else "part"), existing=args.existing, workers=args.workers or 1)
 	if not args.quiet:
 		staged = repo.status()["staged"]
 		subjects = [k for k in staged if k != "_dataset"]

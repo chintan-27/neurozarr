@@ -85,10 +85,19 @@ class InSessions:
 Expr = Cmp | Exists | And | Or | Not | Quant | InSessions
 
 
+_SELECT_LEVELS = ("subject", "session", "recording", "channel", "event", "window", "segment")
+
+
 def _column(node: ast.AST) -> str | None:
 	if isinstance(node, ast.Name):
 		return node.id
 	if isinstance(node, ast.Attribute):
+		if isinstance(node.value, ast.Name) and node.value.id in _SELECT_LEVELS:
+			# repo.select's names (recording.task) parse fine here but name no column, so
+			# they silently matched nothing
+			hint = f"participant.{node.attr}" if node.value.id == "subject" else node.attr
+			raise ValidationError(f"{ast.unparse(node)!r}: query names fields plainly, e.g. {hint!r}; "
+								  f"'{node.value.id}.<field>' is repo.select's language")
 		base = _column(node.value)
 		return None if base is None else f"{base}.{node.attr}"
 	if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "col" \

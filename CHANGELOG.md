@@ -80,6 +80,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A `.fif` holding no recording (MaxFilter's crosstalk file, BIDS `acq-crosstalk`) no
   longer stops a BIDS MEG conversion; it is kept like any file no reader turns into data.
 - Python 3.12: parallel conversion no longer calls `os.process_cpu_count` (3.13+).
+- A conversion worker that dies (most often: `add(workers=N)` called from a script
+  without `if __name__ == "__main__":`) now says so and what to do, not a bare
+  `BrokenProcessPool`.
+- `neurozarr query` / `Repo.query` refuse `repo.select`-style names (`recording.task`,
+  `subject.age`) with the name to use instead; they used to match nothing, silently.
+- `neurozarr add -j N` counts its progress in parts of the work, not "subjects".
 - Runs on Python 3.12 and 3.13 again: zstd comes from numcodecs before 3.14, where the
   standard library has it.
 - A commit killed partway could leave a store that read fine but could never be written

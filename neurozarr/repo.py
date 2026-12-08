@@ -17,6 +17,7 @@ import tempfile
 import multiprocessing
 import warnings
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
+from concurrent.futures.process import BrokenProcessPool
 from types import SimpleNamespace
 import pickle
 
@@ -780,7 +781,14 @@ class Repo:
 				del jobs
 				done = as_completed(futures)
 				for future in progress(done) if progress else done:
-					sub, written, deleted, captured = future.result()
+					try:
+						sub, written, deleted, captured = future.result()
+					except BrokenProcessPool as e:  # the bare error names no cause
+						raise BrokenProcessPool(
+							"a conversion worker process died. Workers are started with spawn, which "
+							"re-runs the calling script: put add(..., workers=N) under "
+							"`if __name__ == \"__main__\":`. If it already is, the worker may have run "
+							"out of memory; try fewer workers.") from e
 					writer = self._writers[sub]
 					writer.replay(written, deleted)
 					written.path.unlink()
