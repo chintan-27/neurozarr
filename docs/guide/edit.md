@@ -3,7 +3,7 @@
 Fixing a typo'd attribute, renaming a session, or dropping an item you no
 longer want doesn't require rewriting a store. Every level — the dataset, a
 subject, a session, and each item — supports this the same way: nothing is
-committed until {meth}`~neurozarr.Repo.save`, same as ingesting new data.
+committed until {meth}`~neurozarr.Repo.commit`, same as ingesting new data.
 
 ## Adding or updating metadata
 

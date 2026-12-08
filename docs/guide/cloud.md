@@ -36,11 +36,22 @@ A single pre-built `icechunk.Storage` is rejected because reusing it would alias
 all subjects into one repository. Keep credentials out of URIs; pass them as
 storage options so they are never persisted or logged.
 
+## Fast reads from S3
+
+Install the `s3` extra (`obstore`) and reads from an `s3://` store go straight to the
+store's files instead of through Icechunk. A cold read of one window then takes 5
+requests instead of 12, and the chunks of a longer read are fetched at the same time.
+Nothing else changes: the same calls, the same results, and anything the fast path does
+not handle falls back to Icechunk. Writes always go through Icechunk.
+
+S3-compatible servers (MinIO, versitygw, Ceph) work too; pass `endpoint_url=` and, if
+the server needs it, `force_path_style=True`, the same options Icechunk takes.
+
 ## Things that differ on object storage
 
 Object stores can't be listed like a directory, so a store keeps its own index
 of which subjects it contains, written when you call
-{meth}`~neurozarr.Repo.save`. {meth}`~neurozarr.Repo.subjects` reads that index.
+{meth}`~neurozarr.Repo.commit`. {meth}`~neurozarr.Repo.subjects` reads that index.
 
 Because each subject is a separate repository, reading matches from
 {meth}`~neurozarr.Repo.find` opens the candidate subject repositories. The

@@ -1,47 +1,34 @@
-# Converting faster, and converting again
+# Speed and size
 
-## Converting subjects in parallel
+## Converting in parallel
 
-Each subject is a separate repository, so subjects can be written at the same
-time without coordinating — no shared session, no write conflicts. Pass
-`workers` to {meth}`~neurozarr.Repo.ingest` to ingest that many subjects at once,
-one process each:
+Pass `workers` to {meth}`~neurozarr.Repo.add` to convert with that many processes:
 
 ```python
 from neurozarr import Repo
-from neurozarr.readers import BidsReader
 
-repo = Repo.init("./study.zarr")
-repo.add(BidsReader("./BIDS"), workers=6)
-repo.commit("convert")
+if __name__ == "__main__":      # required: workers are started with spawn
+    repo = Repo.init("./study.zarr")
+    repo.add("./BIDS", workers=6)
+    repo.commit("convert")
 ```
 
-This is the same ingest as without `workers`, run side by side: each worker
-writes its subject into a fork of that subject's session, the forks are merged
-back, and `commit()` commits and publishes exactly as it does after a serial
-ingest. Any reader with `subjects()` and `for_subject()` works — `BidsReader`,
-`ManifestReader` and `SmartReader` all have them; a reader without them, or an
-in-memory store, ingests serially. If a subject fails, nothing is published.
+**Workers encode, the parent writes.** Work is split into recordings (a recording with
+its sidecars, for a BIDS folder) or else into subjects. Each worker reads its piece and
+compresses it in memory; the parent then writes the encoded bytes into the store, which
+costs about 5% of a serial conversion. Dataset, subject and session metadata are written
+first, by the parent, so workers never write the same thing twice. If anything fails,
+nothing is committed. A reader without `units()` or `subjects()`, or an in-memory
+store, converts serially.
 
-The explicit API (`visit.add_recording(...)`) stays serial on purpose: it is for
-adding things by hand. To write custom logic at scale, put it in a reader — an
-object whose `read()` yields items, plus `subjects()`/`for_subject()` — and pass
-that to `ingest(..., workers=N)` rather than managing processes yourself.
+Reading signal files and compressing them are both CPU-bound, which is why this uses
+processes rather than threads. Recordings are opened without preloading and written
+one chunk at a time, so peak memory is set by {class}`~neurozarr.CodecConfig`, not by
+the largest recording.
 
-Reading signal files and compressing them are both CPU-bound, which is why this
-uses processes rather than threads.
-
-Recordings are opened without preloading. The writer requests one destination
-chunk at a time from MNE, so peak memory is governed by `CodecConfig` rather
-than by the largest recording.
-
-A subject is the unit of work, so the total time is bounded by the largest
-single subject no matter how many workers you give it. If one participant holds
-most of a dataset, expect the speedup to flatten out well before `workers`
-reaches the subject count.
-
-Dataset-level metadata is written once by the parent process rather than by the
-workers, so they never race to write the same shared metadata.
+The explicit API (`visit.add_recording(...)`) stays serial on purpose: it is for adding
+things by hand. For custom logic at scale, put it in a reader and pass that to
+`add(..., workers=N)`.
 
 ## Choosing codecs
 
@@ -75,7 +62,7 @@ The explicit API (`visit.add_recording(...)`) doesn't probe: it uses
 ## Controlling how data is packed
 
 {class}`~neurozarr.CodecConfig` trades size, fidelity, and windowed-read cost
-against each other. Pass one to {meth}`~neurozarr.Repo.create`:
+against each other. Pass one to {meth}`~neurozarr.Repo.init`:
 
 ```python
 from neurozarr import Repo, CodecConfig
@@ -121,3 +108,50 @@ On the command line both are flags:
 ```bash
 neurozarr add ./BIDS -j 6 --existing skip && neurozarr commit -m "new sessions"
 ```
+
+## How reads are made fast
+
+A read never goes through Icechunk if it doesn't have to. Icechunk writes every version,
+and only Icechunk writes; but the files it writes (a list of branches, one snapshot file
+per version, manifests of chunk locations, and the chunks) follow a published format, so
+neurozarr reads them directly:
+
+- **Local disk.** Opening a store reads the branch and the snapshot file; a read looks up
+  only the chunk locations it needs and reads those chunks as plain files. Through
+  Icechunk, one recording's chunks took 105 ms from the OS cache; read directly, 21 ms.
+- **S3.** With `pip install "neurozarr[s3]"` (obstore), a cold read of one window needs 5
+  requests instead of Icechunk's 12, and the chunks of a longer read are fetched
+  concurrently.
+
+Snapshots and manifests never change once written, so each is read once per process.
+Anything the direct reader does not recognise (another format version, virtual chunks,
+other cloud storage, an S3 option it can't map) falls back to Icechunk: slower, never
+wrong. Writes always go through Icechunk, so commits, branches and crash safety are
+Icechunk's.
+
+## Benchmark results
+
+Measured for the accompanying paper on three public datasets (CHB-MIT scalp EEG, 685
+recordings; HBN-EEG, 1,342 recordings of 129 channels; DANDI 000397, six 384-channel
+Neuropixels recordings), against HDF5, NWB, TileDB, BIDS files and virtual Zarr
+references, each tuned within the same budget and used as its users would:
+
+- **Reads and searches:** faster than the fastest other format in 26 of 30 comparisons
+  (local disk and S3); per comparison, a median of 2.6× faster (IQR 1.4–3.7×).
+- **Finding every recording of a subject or task:** 9–15 ms, against 31 ms–1.7 s for the
+  fastest other format.
+- **A one-channel, one-second correction:** 1.5–16 MB stored, against 0.5–10 GB when the
+  edited files are versioned whole.
+- **Going back to an earlier version:** at most 90 ms.
+
+**Where it loses.** All four losses are on the probe dataset. One channel of a
+384-channel recording reads about 3× faster from the NWB files through virtual
+references, because neurozarr stores 64 channels per chunk (the same blocks that make
+whole-recording and long reads fast). Over S3, a whole probe recording reads 1.3×
+faster from TileDB, and a search over a three-file dataset is faster by listing the
+files. A cold 1 s window costs 1.5× what unversioned Zarr with the same layout does
+(4–20 ms more).
+
+Choose `optimize="speed"` when conversion and read time matter most, and
+`optimize="size"` when storage does: it made stores within 1% of the smallest format on
+EEG and 5% smaller on the probe recordings, at up to 9× the conversion time.

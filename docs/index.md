@@ -1,21 +1,23 @@
 # neurozarr
 
-Put neural and behavioral recordings into a **versioned, cloud-ready Zarr/Icechunk store** — whatever shape your source data is in.
-
-Add recordings one at a time, describe a pile of files in a table, or write a reader for your own format. However the data goes in, it comes out with the same predictable structure, a full version history, and fast reads of any slice of it.
+Put a folder of neural recordings (EEG, iEEG, MEG, probes, behaviour) into one store
+that keeps every version, searches in milliseconds, and reads any slice without reading
+the rest, on your laptop or in an S3 bucket.
 
 ```python
 from neurozarr import Repo
 
 repo = Repo.init("./study.zarr")
+repo.add("./my_dataset")                 # a BIDS folder, a table of files, or any folders
+repo.commit("first import")
 
-visit = repo.create_subject("sub-001").add_visit("ses-1")
-visit.add_recording(my_raw, task="Rest", run=1)
-repo.commit("first recording")
-
-rec = Repo.open("./study.zarr").subject("sub-001").visit("ses-1").recording(task="Rest", run=1)
-values, meta = rec.data(tmin=10, tmax=20)     # ten seconds, without reading the rest
+rec = repo.get("sub-01/ses-1/eeg/task-rest_run-1")
+values, meta = rec.data(tmin=10, tmax=20)   # ten seconds, nothing else read
 ```
+
+That is the whole workflow: **add, commit, read.** {doc}`quickstart` walks through a
+full example; {doc}`guide/performance` has the benchmark results, including where
+neurozarr is not the fastest choice.
 
 Inside the store, data is filed by subject → session → datatype → entities, following BIDS naming conventions. That is a choice about the *output*, not a requirement on your *input* — see {doc}`guide/layout`. You do not need BIDS-formatted data to use this; if you happen to have some, there is a reader for it.
 

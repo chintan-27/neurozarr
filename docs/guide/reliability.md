@@ -1,6 +1,6 @@
 # Reliability and store compatibility
 
-Use {meth}`neurozarr.Repo.create` when a destination must be new and
+Use {meth}`neurozarr.Repo.init` when a destination must be new and
 {meth}`neurozarr.Repo.open` for an existing store. Unlike the compatibility
 constructor, neither can silently turn a misspelled input path into a new empty
 store.

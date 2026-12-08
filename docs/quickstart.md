@@ -126,7 +126,7 @@ repo.add(ManifestReader("manifest.csv"))
 version = repo.commit("first conversion")
 ```
 
-{meth}`~neurozarr.Repo.create` makes a new store and fails if one already
+{meth}`~neurozarr.Repo.init` makes a new store and fails if one already
 exists, so a typo in the path cannot silently create a second store. Use
 {meth}`~neurozarr.Repo.open` for a store that already exists.
 
