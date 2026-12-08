@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.0] — 2026-12-08
+
 ### Added
 
 - One file decoder for every reader (`neurozarr/readers/filetypes.py`): `BidsReader`,
@@ -33,6 +35,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Performance
 
+- Reads skip Icechunk and read the store's files directly (`neurozarr/direct.py`): on
+  local disk, and on S3 with `pip install "neurozarr[s3]"` (obstore). Opening a store
+  reads the branch and the snapshot; a read looks up only the chunk locations it needs
+  (one HBN-EEG recording: 105 to 21 ms from the OS cache). Over S3 a cold window takes 5
+  requests instead of 12, the branch is read once per open, and the chunks of a longer
+  read are fetched concurrently. Anything it does not recognise falls back to Icechunk.
+- One-chunk reads run on the calling thread; chunk locations are parsed once, not once
+  per thread, when a read's threads reach them together (a cold one-channel read of a
+  384-channel probe recording had eight threads parse them all at once).
+- `import neurozarr` loads Icechunk, zarr, pandas and numcodecs on first use, and small
+  stores are opened and searched from Icechunk's files alone.
+- Chunks are written in order, and a correction updates only the per-second statistics
+  of the seconds it touched.
 - `import neurozarr` takes ~0.6 s instead of ~1.9 s: the EDF annotation patch is applied
   on the first EDF read, not at import (importing `mne.io.edf` pulled in scipy.signal and
   matplotlib, paid even by code that only reads a store).
@@ -65,6 +80,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A `.fif` holding no recording (MaxFilter's crosstalk file, BIDS `acq-crosstalk`) no
   longer stops a BIDS MEG conversion; it is kept like any file no reader turns into data.
 - Python 3.12: parallel conversion no longer calls `os.process_cpu_count` (3.13+).
+- Runs on Python 3.12 and 3.13 again: zstd comes from numcodecs before 3.14, where the
+  standard library has it.
 - A commit killed partway could leave a store that read fine but could never be written
   again ("object not found" on every later open for writing): the staging area still
   named a fork whose snapshot the commit had already deleted. Commits are now journaled
