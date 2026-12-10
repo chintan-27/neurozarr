@@ -35,19 +35,22 @@ import os
 import struct
 import threading
 from collections.abc import Callable, Iterator, Mapping
-def _decompress(data: bytes | memoryview) -> bytes:
-	"""zstd: the standard library's from Python 3.14, else numcodecs' (zarr depends on it)."""
-	try:
-		from compression import zstd
-	except ImportError:  # 3.12, 3.13
-		from numcodecs import Zstd  # type: ignore[import-untyped]
-		return bytes(Zstd().decode(data))
-	return zstd.decompress(data)
 from pathlib import Path
 from typing import Any, cast
 from urllib.parse import urlparse
 
 from .log import logger
+
+# zstd: the standard library's from Python 3.14, else numcodecs' (zarr depends on it). Chosen
+# once, here: a failed import is not remembered, so trying it per call searched the whole module
+# path every time -- ~10 ms of every cold read on 3.12 on a busy HiPerGator node (job 55034766).
+try:
+	from compression import zstd
+	_decompress: Callable[[bytes | memoryview], bytes] = zstd.decompress
+except ImportError:  # 3.12, 3.13
+	from numcodecs import Zstd  # type: ignore[import-untyped]
+	_ZSTD = Zstd()
+	_decompress = lambda data: bytes(_ZSTD.decode(data))  # noqa: E731
 
 _MAGIC = b"ICE\xf0\x9f\xa7\x8aCHUNK"
 _HEADER = 39  # magic (12) + implementation name (24) + spec version, file type, compression
