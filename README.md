@@ -23,9 +23,9 @@ Measured on three public datasets (CHB-MIT, HBN-EEG, DANDI 000397) against HDF5,
 TileDB, BIDS files and virtual Zarr references, each set up the way its users would:
 
 - **Fast reads.** For each read and search, neurozarr against the *fastest* other format:
-  a median of 2.6× faster (interquartile range 1.4–3.7×; 30 comparisons, local disk and
+  a median of 3.2× faster (interquartile range 1.7–4.4×; 30 comparisons, local disk and
   S3). It was faster in all 20 comparisons on the two EEG datasets.
-- **Fast search.** Finding every recording of a subject or task takes 9–15 ms, from an
+- **Fast search.** Finding every recording of a subject or task takes 2–5 ms, from an
   index kept with each version; per-second statistics find *when* a channel was loud
   without reading samples.
 - **Cheap corrections, real versions.** Fixing one second of one channel stores
@@ -37,9 +37,10 @@ TileDB, BIDS files and virtual Zarr references, each set up the way its users wo
   against independently parsed EDF, NWB and EEGLAB files).
 
 Where it is *not* the best choice: reading one channel of a 384-channel probe recording
-is about 3× faster from the original NWB files through virtual references, because
-neurozarr stores 64 channels per chunk. A cold read of a 1 s window costs 1.5× what
-unversioned Zarr does (4–20 ms more).
+is 2–3× faster from the original NWB files through virtual references, because
+neurozarr stores 64 channels per chunk. A cold read of a 1 s window costs up to 1.7× what
+unversioned Zarr does (at most 5 ms more). Details, and all five comparisons it lost, in
+the [performance guide](docs/guide/performance.md#benchmark-results).
 
 ## Install
 

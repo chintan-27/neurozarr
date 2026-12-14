@@ -6,6 +6,23 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- Python 3.12 and 3.13: every read that decompressed Icechunk metadata tried to import
+  the standard library's zstd (3.14 only), failed, and searched the whole module path
+  again, since Python does not remember a failed import. On a busy cluster node with the
+  environment on a shared file system that was ~10 ms of CPU per cold read. The decoder
+  is now chosen once, at import: on HiPerGator a cold 1 s window went from 18.3 to 11.2 ms
+  and searches from 9–15 to 2–5 ms.
+
+### Benchmark
+
+- `scripts/bench/window_ab.py`: neurozarr against plain Zarr (or a NumPy array of the
+  same shape) in alternating fresh processes on one node, with garbage collection,
+  `getrusage`, cProfile, and the kernel's compaction and 2 MB page counters per read.
+  It found the import above, and showed that whole reads of 50–100 GB arrays on shared
+  nodes swing 3–6× with memory compaction, for any format.
+
 ## [0.2.0] — 2026-12-08
 
 ### Added

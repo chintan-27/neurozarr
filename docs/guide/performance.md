@@ -136,21 +136,37 @@ recordings; HBN-EEG, 1,342 recordings of 129 channels; DANDI 000397, six 384-cha
 Neuropixels recordings), against HDF5, NWB, TileDB, BIDS files and virtual Zarr
 references, each tuned within the same budget and used as its users would:
 
-- **Reads and searches:** faster than the fastest other format in 26 of 30 comparisons
-  (local disk and S3); per comparison, a median of 2.6× faster (IQR 1.4–3.7×).
-- **Finding every recording of a subject or task:** 9–15 ms, against 31 ms–1.7 s for the
+- **Reads and searches:** faster than the fastest other format in 25 of 30 comparisons
+  (local disk and S3); per comparison, a median of 3.2× faster (IQR 1.7–4.4×).
+- **Finding every recording of a subject or task:** 2–5 ms, against 31 ms–1.7 s for the
   fastest other format.
 - **A one-channel, one-second correction:** 1.5–16 MB stored, against 0.5–10 GB when the
   edited files are versioned whole.
-- **Going back to an earlier version:** at most 90 ms.
+- **Going back to an earlier version:** at most 73 ms.
 
-**Where it loses.** All four losses are on the probe dataset. One channel of a
-384-channel recording reads about 3× faster from the NWB files through virtual
-references, because neurozarr stores 64 channels per chunk (the same blocks that make
-whole-recording and long reads fast). Over S3, a whole probe recording reads 1.3×
-faster from TileDB, and a search over a three-file dataset is faster by listing the
-files. A cold 1 s window costs 1.5× what unversioned Zarr with the same layout does
-(4–20 ms more).
+**Where it loses.** All five losses are on the probe dataset:
+
+- One channel of a 384-channel recording reads 2.8× faster from local disk and 2.1× faster
+  over S3 from the NWB files through virtual references, because neurozarr stores 64
+  channels per chunk (the same blocks that make whole-recording and long reads fast).
+- Over S3, a search over this three-file dataset is faster by listing the files (13 against
+  26 ms).
+- A whole probe recording read 1.2× faster from TileDB on local disk and 1.06× faster over
+  S3. Both are within the spread of whole reads on a shared machine (below), so these two
+  are not settled either way.
+
+A cold 1 s window costs up to 1.7× what unversioned Zarr with the same layout does (at
+most 5 ms more).
+
+**Whole reads of very large recordings on shared machines.** Reading a whole probe
+recording builds a 50–100 GB array, and on a busy Linux node the same read took anywhere
+from 11 to 42 s. The cause is the kernel, not the format: when free memory is fragmented,
+the kernel pauses the program to assemble 2 MB pages, and the pauses grow with what other
+jobs are doing. A plain NumPy array of the same size swung the same way (6 to 29 s), and
+the program's own CPU time stayed constant. If you read whole recordings of this size,
+read them in blocks (`rec.data(start=, stop=)`, see [Reading](read.md)) where you can, or ask your
+administrators about transparent huge page defragmentation (`defer` instead of
+`madvise`).
 
 Choose `optimize="speed"` when conversion and read time matter most, and
 `optimize="size"` when storage does: it made stores within 1% of the smallest format on
