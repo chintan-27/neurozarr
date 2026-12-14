@@ -45,7 +45,7 @@ from .log import logger
 # once, here: a failed import is not remembered, so trying it per call searched the whole module
 # path every time -- ~10 ms of every cold read on 3.12 on a busy HiPerGator node (job 55034766).
 try:
-	from compression import zstd
+	from compression import zstd  # type: ignore[import-not-found, unused-ignore]  # 3.14+
 	_decompress: Callable[[bytes | memoryview], bytes] = zstd.decompress
 except ImportError:  # 3.12, 3.13
 	from numcodecs import Zstd  # type: ignore[import-untyped]

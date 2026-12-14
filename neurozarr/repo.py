@@ -1537,7 +1537,11 @@ class Repo:
 
 	@contextmanager
 	def record(self) -> Iterator["Recorded"]:
-		"""Note every read plan run inside the block, to save and replay later::
+		"""Note every read plan run inside the block, to save and replay later.
+
+		Examples
+		--------
+		::
 
 			with repo.record() as reads:
 				...                         # plans load as usual

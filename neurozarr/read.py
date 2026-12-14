@@ -561,8 +561,6 @@ class RecordingView:
 
 	Attributes
 	----------
-	entities : dict
-		BIDS entities parsed from the group name, e.g. ``{"task": "Rest", "run": "1"}``.
 	path : str
 		Where the recording sits in the store, e.g.
 		``"sub-001/ses-1/ieeg/task-Rest_run-1"``.

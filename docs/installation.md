@@ -14,7 +14,7 @@ Add them in brackets, e.g. `pip install "neurozarr[s3,formats] @ git+https://git
 | Extra | Adds | For |
 |---|---|---|
 | `s3` | `obstore` | fast reads from S3, straight from the store's files (see {doc}`guide/performance`) |
-| `formats` | `nibabel`, `neo`, `pydicom`, `tifffile`, `imagecodecs`, `defusedxml`, `antio`, `pymef`, `curryreader`, `pymatreader`, `mffpy`, `hdf5plugin` | every file format past what `mne` reads: NIfTI, spike and intracellular systems, DICOM, TIFF/OME-TIFF, EGI MFF, ANT, MEF3, Curry, FieldTrip, compressed NWB |
+| `formats` | `nibabel`, `neo`, `pydicom`, `tifffile`, `imagecodecs`, `defusedxml`, `antio`, `pymef`, `curryreader`, `pymatreader`, `mffpy`, `hdf5plugin`, `pynwb` | every file format past what `mne` reads: NIfTI, spike and intracellular systems, DICOM, TIFF/OME-TIFF, EGI MFF, ANT, MEF3, Curry, FieldTrip, NWB |
 | `imaging` | `nibabel` | NIfTI only |
 | `docs` | `sphinx`, `myst-parser`, `furo` | building these pages |
 | `dev` | test and type-checking tools, and every optional reader | working on neurozarr |
